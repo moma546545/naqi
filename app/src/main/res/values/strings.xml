@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Naqi Studio</string>
+    <string name="offline_badge">Offline processing after model setup</string>
+    <string name="notification_channel_name">Audio Processing</string>
+</resources>

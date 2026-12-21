@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">نقي ستوديو</string>
+    <string name="offline_badge">معالجة Offline بعد تجهيز الموديلات</string>
+    <string name="notification_channel_name">معالجة الصوت</string>
+</resources>

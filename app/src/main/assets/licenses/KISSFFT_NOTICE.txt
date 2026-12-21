@@ -1,0 +1,8 @@
+Third-Party Notice — KissFFT
+Library: mborgerding/kissfft (release tag 131.2.0)
+URL: https://github.com/mborgerding/kissfft/releases/tag/131.2.0
+License: BSD-3-Clause (NOT MIT)
+
+Note: The full verbatim BSD-3-Clause license text from the upstream KissFFT 131.2.0
+archive (`LICENSES/BSD-3-Clause` / `COPYING`) must be bundled in releases.
+In CI, `build-apk.yml` preserves the license requirement as tracked in `docs/LICENSES.md`.
