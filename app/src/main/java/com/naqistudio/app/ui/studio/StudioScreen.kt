@@ -1,5 +1,6 @@
 package com.naqistudio.app.ui.studio
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -23,6 +24,8 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Redo
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Undo
 import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material3.Button
@@ -37,11 +40,17 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -71,9 +80,11 @@ fun StudioScreen(
     mixerState: MixerState,
     segments: List<KeepSegment>,
     gapConfig: GapDetectorConfig,
+    sileroVadReady: Boolean,
     canUndo: Boolean,
     canRedo: Boolean,
     exportMessage: String?,
+    canShareLastExport: Boolean,
     isBusy: Boolean,
     onTogglePlay: () -> Unit,
     onSeekMs: (Long) -> Unit,
@@ -86,7 +97,10 @@ fun StudioScreen(
     onPreviewSelectedGaps: () -> Unit,
     onExportWav: () -> Unit,
     onExportM4a: () -> Unit,
-    onExportVideoStreamCopy: () -> Unit
+    onExportVocalsOnly: () -> Unit,
+    onExportInstrumentalOnly: () -> Unit,
+    onExportVideoStreamCopy: () -> Unit,
+    onShareLastExport: () -> Unit
 ) {
     if (project == null) {
         Column(
@@ -97,12 +111,7 @@ fun StudioScreen(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Icon(
-                imageVector = Icons.Outlined.AutoFixHigh,
-                contentDescription = null,
-                tint = StudioAccent,
-                modifier = Modifier.size(48.dp)
-            )
+            Icon(Icons.Outlined.AutoFixHigh, null, tint = StudioAccent, modifier = Modifier.size(48.dp))
             Spacer(Modifier.height(12.dp))
             Text("الاستوديو جاهز!", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(6.dp))
@@ -115,6 +124,7 @@ fun StudioScreen(
     }
 
     val stats = GapRemoverEngine.computeStats(segments, gapConfig.speedUpFactor)
+    var showAdvancedGap by rememberSaveable { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier
@@ -151,32 +161,25 @@ fun StudioScreen(
                         FilterChip(
                             selected = mixerState.abCompareOriginal,
                             onClick = { onMixerChange(mixerState.copy(abCompareOriginal = !mixerState.abCompareOriginal)) },
-                            label = {
-                                Text(if (mixerState.abCompareOriginal) "A: الأصلي" else "B: المفصول")
-                            },
-                            leadingIcon = {
-                                Icon(Icons.Outlined.CompareArrows, null, modifier = Modifier.size(18.dp))
-                            }
+                            label = { Text(if (mixerState.abCompareOriginal) "A: الأصلي" else "B: المفصول") },
+                            leadingIcon = { Icon(Icons.Outlined.CompareArrows, null, modifier = Modifier.size(18.dp)) }
                         )
 
                         Spacer(Modifier.weight(1f))
-                        Text(
-                            text = "${formatMs(positionMs)} / ${formatMs(durationMs)}",
-                            style = MaterialTheme.typography.bodySmall
-                        )
+                        Text("${formatMs(positionMs)} / ${formatMs(durationMs)}", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
         }
 
-        // Interactive Waveform with Red Gap Overlays
+        // Interactive Waveform + smooth Seek Slider
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = StudioSurface),
                 border = BorderStroke(1.dp, StudioOutline),
                 shape = RoundedCornerShape(16.dp)
             ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         text = "Waveform التفاعلية — اضغط على أي منطقة حمراء لإبقائها أو إزالتها",
                         style = MaterialTheme.typography.bodySmall,
@@ -192,6 +195,13 @@ fun StudioScreen(
                             if (idx >= 0) onTapSegmentIndex(idx) else onSeekMs(ms)
                         }
                     )
+                    if (durationMs > 0L) {
+                        Slider(
+                            value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat()),
+                            onValueChange = { onSeekMs(it.toLong()) },
+                            valueRange = 0f..durationMs.toFloat()
+                        )
+                    }
                 }
             }
         }
@@ -244,12 +254,8 @@ fun StudioScreen(
                     ) {
                         Text("إزالة فراغات الموسيقى الذكية", style = MaterialTheme.typography.titleMedium, color = StudioAccent)
                         Row {
-                            IconButton(onClick = onUndo, enabled = canUndo) {
-                                Icon(Icons.Outlined.Undo, contentDescription = "Undo")
-                            }
-                            IconButton(onClick = onRedo, enabled = canRedo) {
-                                Icon(Icons.Outlined.Redo, contentDescription = "Redo")
-                            }
+                            IconButton(onClick = onUndo, enabled = canUndo) { Icon(Icons.Outlined.Undo, "Undo") }
+                            IconButton(onClick = onRedo, enabled = canRedo) { Icon(Icons.Outlined.Redo, "Redo") }
                         }
                     }
 
@@ -262,7 +268,9 @@ fun StudioScreen(
                         FilterChip(
                             selected = gapConfig.mode == GapDetectionMode.SPEECH_VIDEO,
                             onClick = { onGapConfigChange(gapConfig.copy(mode = GapDetectionMode.SPEECH_VIDEO)) },
-                            label = { Text("كلام / فيديو") }
+                            label = {
+                                Text(if (sileroVadReady) "كلام / فيديو (VAD ✅)" else "كلام / فيديو (RMS)")
+                            }
                         )
                     }
 
@@ -281,10 +289,7 @@ fun StudioScreen(
                     }
 
                     Column {
-                        Text(
-                            "أقل مدة فراغ: ${"%.1f".format(gapConfig.minGapMs / 1000f)} ثانية",
-                            style = MaterialTheme.typography.bodySmall
-                        )
+                        Text("أقل مدة فراغ: ${"%.1f".format(gapConfig.minGapMs / 1000f)} ثانية", style = MaterialTheme.typography.bodySmall)
                         Slider(
                             value = gapConfig.minGapMs.toFloat(),
                             onValueChange = { onGapConfigChange(gapConfig.copy(minGapMs = it.toLong())) },
@@ -304,6 +309,50 @@ fun StudioScreen(
                         )
                     }
 
+                    TextButton(onClick = { showAdvancedGap = !showAdvancedGap }) {
+                        Icon(Icons.Outlined.Tune, null, modifier = Modifier.size(18.dp), tint = StudioAccent)
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (showAdvancedGap) "إخفاء الضبط الدقيق" else "ضبط دقيق (dB / Padding / Crossfade)", color = StudioAccent)
+                    }
+
+                    AnimatedVisibility(visible = showAdvancedGap) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("فتح الصوت (openDb): ${gapConfig.openDb.toInt()} dBFS", style = MaterialTheme.typography.bodySmall)
+                            Slider(
+                                value = gapConfig.openDb,
+                                onValueChange = {
+                                    val newOpen = it
+                                    val safeClose = minOf(gapConfig.closeDb, newOpen - 2f)
+                                    onGapConfigChange(gapConfig.copy(openDb = newOpen, closeDb = safeClose))
+                                },
+                                valueRange = -55f..-18f
+                            )
+                            Text("إغلاق الصوت (closeDb): ${gapConfig.closeDb.toInt()} dBFS", style = MaterialTheme.typography.bodySmall)
+                            Slider(
+                                value = gapConfig.closeDb,
+                                onValueChange = {
+                                    onGapConfigChange(gapConfig.copy(closeDb = minOf(it, gapConfig.openDb - 2f)))
+                                },
+                                valueRange = -65f..-22f
+                            )
+                            Text("Padding قبل/بعد: ${gapConfig.paddingBeforeMs}ms / ${gapConfig.paddingAfterMs}ms", style = MaterialTheme.typography.bodySmall)
+                            Slider(
+                                value = gapConfig.paddingBeforeMs.toFloat(),
+                                onValueChange = {
+                                    val p = it.toLong()
+                                    onGapConfigChange(gapConfig.copy(paddingBeforeMs = p, paddingAfterMs = p + 40L))
+                                },
+                                valueRange = 50f..400f
+                            )
+                            Text("Crossfade اللحام: ${gapConfig.crossfadeMs} ms", style = MaterialTheme.typography.bodySmall)
+                            Slider(
+                                value = gapConfig.crossfadeMs.toFloat(),
+                                onValueChange = { onGapConfigChange(gapConfig.copy(crossfadeMs = it.toLong())) },
+                                valueRange = 10f..100f
+                            )
+                        }
+                    }
+
                     Text(
                         text = "المُكتشف: ${stats.gapCount} فراغ — توفير ${formatMs(stats.totalRemovedMs)}",
                         style = MaterialTheme.typography.labelMedium,
@@ -316,23 +365,20 @@ fun StudioScreen(
                             enabled = !isBusy,
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColors(containerColor = StudioAccent)
-                        ) {
-                            Text("تحليل الفراغات", fontWeight = FontWeight.Bold)
-                        }
+                        ) { Text("تحليل الفراغات", fontWeight = FontWeight.Bold) }
+
                         OutlinedButton(
                             onClick = onPreviewSelectedGaps,
                             enabled = !isBusy && stats.gapCount > 0,
                             modifier = Modifier.weight(1f),
                             border = BorderStroke(1.dp, StudioAmber)
-                        ) {
-                            Text("معاينة الفراغات", color = StudioAmber)
-                        }
+                        ) { Text("معاينة الكل", color = StudioAmber) }
                     }
                 }
             }
         }
 
-        // Export Controls
+        // Export Controls (MediaStore Downloads/NaqiStudio + Share + Individual Stems)
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = StudioSurface),
@@ -340,7 +386,8 @@ fun StudioScreen(
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("التصدير (بنفس قائمة KeepSegments لكل المسارات)", style = MaterialTheme.typography.titleMedium)
+                    Text("التصدير والمشاركة (Downloads/NaqiStudio)", style = MaterialTheme.typography.titleMedium)
+
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         Button(
                             onClick = onExportWav,
@@ -350,17 +397,32 @@ fun StudioScreen(
                         ) {
                             Icon(Icons.Outlined.Download, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("WAV")
+                            Text("Mix WAV")
                         }
                         OutlinedButton(
                             onClick = onExportM4a,
                             enabled = !isBusy,
                             modifier = Modifier.weight(1f),
                             border = BorderStroke(1.dp, StudioAccent)
-                        ) {
-                            Text("M4A (AAC)", color = StudioAccent)
-                        }
+                        ) { Text("Mix M4A", color = StudioAccent) }
                     }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = onExportVocalsOnly,
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f),
+                            border = BorderStroke(1.dp, StudioOutline)
+                        ) { Text("Vocals فقط") }
+
+                        OutlinedButton(
+                            onClick = onExportInstrumentalOnly,
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f),
+                            border = BorderStroke(1.dp, StudioOutline)
+                        ) { Text("موسيقى فقط") }
+                    }
+
                     if (project.hasVideoTrack) {
                         OutlinedButton(
                             onClick = onExportVideoStreamCopy,
@@ -370,11 +432,24 @@ fun StudioScreen(
                         ) {
                             Icon(Icons.Outlined.VideoFile, null, tint = StudioAccent)
                             Spacer(Modifier.width(6.dp))
-                            Text("تصدير فيديو MP4 (تبديل الصوت Stream Copy)")
+                            Text("تصدير فيديو MP4 (Stream Copy)")
                         }
                     }
+
                     if (!exportMessage.isNullOrBlank()) {
                         Text(exportMessage, style = MaterialTheme.typography.bodySmall, color = StudioAccent)
+                    }
+
+                    if (canShareLastExport) {
+                        OutlinedButton(
+                            onClick = onShareLastExport,
+                            modifier = Modifier.fillMaxWidth(),
+                            border = BorderStroke(1.dp, StudioAccent)
+                        ) {
+                            Icon(Icons.Outlined.Share, null, tint = StudioAccent)
+                            Spacer(Modifier.width(6.dp))
+                            Text("مشاركة آخر ملف مصدّر", color = StudioAccent)
+                        }
                     }
                 }
             }
@@ -407,7 +482,6 @@ private fun InteractiveGapWaveform(
         val h = size.height
         val centerY = h / 2f
 
-        // Red/amber overlays for CUT / MUTE / SPEED_UP segments
         if (durationMs > 0L) {
             for (seg in segments) {
                 if (seg.action == SegmentAction.KEEP) continue
@@ -427,7 +501,6 @@ private fun InteractiveGapWaveform(
             }
         }
 
-        // Waveform bars
         if (peaks.isNotEmpty()) {
             val barStep = w / peaks.size
             for (i in peaks.indices) {
@@ -442,15 +515,9 @@ private fun InteractiveGapWaveform(
             }
         }
 
-        // Playhead
         if (durationMs > 0L) {
             val px = (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) * w
-            drawLine(
-                color = androidx.compose.ui.graphics.Color.White,
-                start = Offset(px, 0f),
-                end = Offset(px, h),
-                strokeWidth = 3f
-            )
+            drawLine(color = Color.White, start = Offset(px, 0f), end = Offset(px, h), strokeWidth = 3f)
         }
     }
 }

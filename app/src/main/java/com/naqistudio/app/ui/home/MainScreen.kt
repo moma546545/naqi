@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Info
@@ -41,6 +42,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -52,17 +55,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.naqistudio.app.R
 import com.naqistudio.app.core.audio.AudioImportMetadata
 import com.naqistudio.app.core.audio.MixerState
 import com.naqistudio.app.data.StudioProject
+import com.naqistudio.app.ml.cloud.CloudConfig
 import com.naqistudio.app.ml.model.ModelRole
 import com.naqistudio.app.ml.model.ModelSpec
 import com.naqistudio.app.ml.model.PinnedModelRegistry
 import com.naqistudio.app.ml.ort.OrtProviderChoice
+import com.naqistudio.app.ml.ort.SeparationPreset
 import com.naqistudio.app.ml.vad.GapDetectorConfig
 import com.naqistudio.app.ml.vad.KeepSegment
+import com.naqistudio.app.service.SeparationUiState
 import com.naqistudio.app.ui.studio.StudioScreen
 import com.naqistudio.app.ui.theme.StudioAccent
 import com.naqistudio.app.ui.theme.StudioAccentMuted
@@ -82,15 +89,6 @@ data class LocalOnnxInspection(
     val matchedSpec: ModelSpec?
 )
 
-data class SeparationUiState(
-    val isRunning: Boolean = false,
-    val statusText: String = "",
-    val progress: Float = 0f,
-    val completedChunks: Int = 0,
-    val totalChunks: Int = 0,
-    val activeProvider: OrtProviderChoice? = null
-)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(
@@ -99,11 +97,23 @@ fun MainScreen(
     importedMedia: AudioImportMetadata?,
     importError: String?,
     isImporting: Boolean,
+    trimStartMs: Long,
+    trimEndMs: Long,
+    onTrimChange: (Long, Long) -> Unit,
     localOnnxResult: LocalOnnxInspection?,
+    sileroVadPath: String?,
     onnxError: String?,
     isHashingOnnx: Boolean,
     preferredProvider: OrtProviderChoice,
     onSelectProvider: (OrtProviderChoice) -> Unit,
+    separationPreset: SeparationPreset,
+    onSelectPreset: (SeparationPreset) -> Unit,
+    useCloudMode: Boolean,
+    onToggleCloudMode: (Boolean) -> Unit,
+    cloudConfig: CloudConfig,
+    onCloudConfigChange: (CloudConfig) -> Unit,
+    cloudTestMessage: String?,
+    onTestCloudHealth: () -> Unit,
     separationState: SeparationUiState,
     savedProjects: List<StudioProject>,
     activeProject: StudioProject?,
@@ -117,10 +127,12 @@ fun MainScreen(
     canUndo: Boolean,
     canRedo: Boolean,
     exportMessage: String?,
+    canShareLastExport: Boolean,
     isStudioBusy: Boolean,
     onPickAudio: () -> Unit,
     onPickVideo: () -> Unit,
     onImportLocalOnnx: () -> Unit,
+    onImportSileroVad: () -> Unit,
     onStartSeparation: () -> Unit,
     onCancelSeparation: () -> Unit,
     onOpenProject: (StudioProject) -> Unit,
@@ -135,7 +147,10 @@ fun MainScreen(
     onPreviewSelectedGaps: () -> Unit,
     onExportWav: () -> Unit,
     onExportM4a: () -> Unit,
-    onExportVideoStreamCopy: () -> Unit
+    onExportVocalsOnly: () -> Unit,
+    onExportInstrumentalOnly: () -> Unit,
+    onExportVideoStreamCopy: () -> Unit,
+    onShareLastExport: () -> Unit
 ) {
     Scaffold(
         containerColor = StudioBg,
@@ -192,9 +207,20 @@ fun MainScreen(
                 importedMedia = importedMedia,
                 importError = importError,
                 isImporting = isImporting,
+                trimStartMs = trimStartMs,
+                trimEndMs = trimEndMs,
+                onTrimChange = onTrimChange,
                 localOnnxResult = localOnnxResult,
                 preferredProvider = preferredProvider,
                 onSelectProvider = onSelectProvider,
+                separationPreset = separationPreset,
+                onSelectPreset = onSelectPreset,
+                useCloudMode = useCloudMode,
+                onToggleCloudMode = onToggleCloudMode,
+                cloudConfig = cloudConfig,
+                onCloudConfigChange = onCloudConfigChange,
+                cloudTestMessage = cloudTestMessage,
+                onTestCloudHealth = onTestCloudHealth,
                 separationState = separationState,
                 savedProjects = savedProjects,
                 onPickAudio = onPickAudio,
@@ -214,9 +240,11 @@ fun MainScreen(
                 mixerState = mixerState,
                 segments = segments,
                 gapConfig = gapConfig,
+                sileroVadReady = !sileroVadPath.isNullOrBlank(),
                 canUndo = canUndo,
                 canRedo = canRedo,
                 exportMessage = exportMessage,
+                canShareLastExport = canShareLastExport,
                 isBusy = isStudioBusy,
                 onTogglePlay = onTogglePlay,
                 onSeekMs = onSeekMs,
@@ -229,14 +257,19 @@ fun MainScreen(
                 onPreviewSelectedGaps = onPreviewSelectedGaps,
                 onExportWav = onExportWav,
                 onExportM4a = onExportM4a,
-                onExportVideoStreamCopy = onExportVideoStreamCopy
+                onExportVocalsOnly = onExportVocalsOnly,
+                onExportInstrumentalOnly = onExportInstrumentalOnly,
+                onExportVideoStreamCopy = onExportVideoStreamCopy,
+                onShareLastExport = onShareLastExport
             )
             2 -> ModelsTab(
                 padding = padding,
                 localOnnxResult = localOnnxResult,
+                sileroVadPath = sileroVadPath,
                 onnxError = onnxError,
                 isHashingOnnx = isHashingOnnx,
-                onImportLocalOnnx = onImportLocalOnnx
+                onImportLocalOnnx = onImportLocalOnnx,
+                onImportSileroVad = onImportSileroVad
             )
             else -> InfoTab(padding = padding)
         }
@@ -249,9 +282,20 @@ private fun HomeTab(
     importedMedia: AudioImportMetadata?,
     importError: String?,
     isImporting: Boolean,
+    trimStartMs: Long,
+    trimEndMs: Long,
+    onTrimChange: (Long, Long) -> Unit,
     localOnnxResult: LocalOnnxInspection?,
     preferredProvider: OrtProviderChoice,
     onSelectProvider: (OrtProviderChoice) -> Unit,
+    separationPreset: SeparationPreset,
+    onSelectPreset: (SeparationPreset) -> Unit,
+    useCloudMode: Boolean,
+    onToggleCloudMode: (Boolean) -> Unit,
+    cloudConfig: CloudConfig,
+    onCloudConfigChange: (CloudConfig) -> Unit,
+    cloudTestMessage: String?,
+    onTestCloudHealth: () -> Unit,
     separationState: SeparationUiState,
     savedProjects: List<StudioProject>,
     onPickAudio: () -> Unit,
@@ -261,7 +305,13 @@ private fun HomeTab(
     onCancelSeparation: () -> Unit,
     onOpenProject: (StudioProject) -> Unit
 ) {
-    val canStart = importedMedia != null && localOnnxResult?.matchedSpec != null && !separationState.isRunning
+    val canStart = importedMedia != null && !separationState.isRunning && (
+        if (useCloudMode) {
+            cloudConfig.isConfigured && cloudConfig.apiToken.isNotBlank()
+        } else {
+            localOnnxResult?.matchedSpec != null
+        }
+    )
 
     LazyColumn(
         modifier = Modifier
@@ -364,9 +414,37 @@ private fun HomeTab(
 
         if (importedMedia != null) {
             item { MediaMetadataCard(importedMedia) }
+            if (importedMedia.durationMs > 2000L) {
+                item {
+                    val maxMs = importedMedia.durationMs.toFloat()
+                    val curStart = trimStartMs.toFloat().coerceIn(0f, maxMs)
+                    val curEnd = trimEndMs.toFloat().coerceIn(curStart, maxMs)
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = StudioSurface),
+                        border = BorderStroke(1.dp, StudioOutline),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("قص مبدئي قبل الفصل (اختياري — Trim)", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "من ${formatDuration(curStart.toLong())} إلى ${formatDuration(curEnd.toLong())} (المدة: ${formatDuration((curEnd - curStart).toLong())})",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StudioAccent
+                            )
+                            RangeSlider(
+                                value = curStart..curEnd,
+                                onValueChange = { range ->
+                                    onTrimChange(range.start.toLong(), range.endInclusive.toLong())
+                                },
+                                valueRange = 0f..maxMs
+                            )
+                        }
+                    }
+                }
+            }
         }
 
-        // Execution Provider Selector + Run Separation CTA
+        // Hybrid Mode Switch (Offline on-device vs BYO Cloud GPU) + Run Separation CTA
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = StudioSurface),
@@ -374,26 +452,95 @@ private fun HomeTab(
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("محرك التشغيل (لقياس MediaTek)", style = MaterialTheme.typography.titleMedium)
+                    Text("وضع الفصل (Hybrid)", style = MaterialTheme.typography.titleMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OrtProviderChoice.entries.forEach { ep ->
-                            FilterChip(
-                                selected = preferredProvider == ep,
-                                onClick = { onSelectProvider(ep) },
-                                label = { Text(ep.name) }
-                            )
-                        }
+                        FilterChip(
+                            selected = !useCloudMode,
+                            onClick = { onToggleCloudMode(false) },
+                            label = { Text("Offline (الموبايل)") }
+                        )
+                        FilterChip(
+                            selected = useCloudMode,
+                            onClick = { onToggleCloudMode(true) },
+                            leadingIcon = { Icon(Icons.Outlined.Cloud, null, modifier = Modifier.size(18.dp)) },
+                            label = { Text("Online (GPU سحابي)") }
+                        )
                     }
 
-                    if (localOnnxResult?.matchedSpec == null) {
+                    if (!useCloudMode) {
+                        Text("محرك التشغيل (MediaTek — NNAPI يفعّل FP16)", style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OrtProviderChoice.entries.forEach { ep ->
+                                FilterChip(
+                                    selected = preferredProvider == ep,
+                                    onClick = { onSelectProvider(ep) },
+                                    label = { Text(if (ep == OrtProviderChoice.NNAPI) "NNAPI FP16" else ep.name) }
+                                )
+                            }
+                        }
+
+                        Text("السرعة مقابل الجودة (Chunk Overlap)", style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SeparationPreset.entries.forEach { p ->
+                                FilterChip(
+                                    selected = separationPreset == p,
+                                    onClick = { onSelectPreset(p) },
+                                    label = { Text(p.labelAr) }
+                                )
+                            }
+                        }
+
+                        if (localOnnxResult?.matchedSpec == null) {
+                            OutlinedButton(
+                                onClick = onGoModels,
+                                modifier = Modifier.fillMaxWidth(),
+                                border = BorderStroke(1.dp, StudioAmber)
+                            ) {
+                                Icon(Icons.Outlined.Memory, null, tint = StudioAmber)
+                                Spacer(Modifier.width(6.dp))
+                                Text("تجهيز موديل .onnx أولاً", color = StudioAmber)
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "أدخل رابط سيرفرك المجاني (Modal / Kaggle) — الـ Token يُحفظ على موبايلك فقط ولا يُضمَّن داخل التطبيق.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StudioTextSecondary
+                        )
+                        OutlinedTextField(
+                            value = cloudConfig.serverUrl,
+                            onValueChange = { onCloudConfigChange(cloudConfig.copy(serverUrl = it)) },
+                            label = { Text("Server URL (https://...modal.run)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = cloudConfig.apiToken,
+                            onValueChange = { onCloudConfigChange(cloudConfig.copy(apiToken = it)) },
+                            label = { Text("API Token السري") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text("الموديل السحابي", style = MaterialTheme.typography.bodySmall)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            CloudConfig.supportedModels.forEach { m ->
+                                FilterChip(
+                                    selected = cloudConfig.selectedModelId == m.id,
+                                    onClick = { onCloudConfigChange(cloudConfig.copy(selectedModelId = m.id)) },
+                                    label = { Text("${m.label} — ${m.description}") }
+                                )
+                            }
+                        }
                         OutlinedButton(
-                            onClick = onGoModels,
+                            onClick = onTestCloudHealth,
                             modifier = Modifier.fillMaxWidth(),
-                            border = BorderStroke(1.dp, StudioAmber)
+                            border = BorderStroke(1.dp, StudioAccent)
                         ) {
-                            Icon(Icons.Outlined.Memory, null, tint = StudioAmber)
-                            Spacer(Modifier.width(6.dp))
-                            Text("تجهيز موديل .onnx أولاً", color = StudioAmber)
+                            Text("اختبار الاتصال بالسيرفر (/health)", color = StudioAccent)
+                        }
+                        if (!cloudTestMessage.isNullOrBlank()) {
+                            Text(cloudTestMessage, style = MaterialTheme.typography.bodySmall, color = StudioAccent)
                         }
                     }
 
@@ -409,10 +556,12 @@ private fun HomeTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(separationState.statusText, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                            OutlinedButton(onClick = onCancelSeparation, border = BorderStroke(1.dp, StudioRed)) {
-                                Icon(Icons.Outlined.Stop, null, tint = StudioRed)
-                                Spacer(Modifier.width(4.dp))
-                                Text("إيقاف وحفظ", color = StudioRed)
+                            if (!useCloudMode) {
+                                OutlinedButton(onClick = onCancelSeparation, border = BorderStroke(1.dp, StudioRed)) {
+                                    Icon(Icons.Outlined.Stop, null, tint = StudioRed)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("إيقاف وحفظ", color = StudioRed)
+                                }
                             }
                         }
                     } else {
@@ -425,9 +574,12 @@ private fun HomeTab(
                             colors = ButtonDefaults.buttonColors(containerColor = StudioAccent),
                             shape = RoundedCornerShape(14.dp)
                         ) {
-                            Icon(Icons.Outlined.AutoFixHigh, contentDescription = null)
+                            Icon(if (useCloudMode) Icons.Outlined.Cloud else Icons.Outlined.AutoFixHigh, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("تشغيل الفصل (Offline)", fontWeight = FontWeight.Bold)
+                            Text(
+                                text = if (useCloudMode) "تشغيل الفصل السحابي" else "تشغيل الفصل (Offline)",
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                         if (separationState.statusText.isNotBlank()) {
                             Text(separationState.statusText, style = MaterialTheme.typography.bodySmall, color = StudioAccent)
@@ -519,9 +671,11 @@ private fun DeviceSpecCard() {
 private fun ModelsTab(
     padding: PaddingValues,
     localOnnxResult: LocalOnnxInspection?,
+    sileroVadPath: String?,
     onnxError: String?,
     isHashingOnnx: Boolean,
-    onImportLocalOnnx: () -> Unit
+    onImportLocalOnnx: () -> Unit,
+    onImportSileroVad: () -> Unit
 ) {
     LazyColumn(
         modifier = Modifier
@@ -542,7 +696,25 @@ private fun ModelsTab(
             ) {
                 Icon(Icons.Outlined.FolderOpen, contentDescription = null, tint = StudioAccent)
                 Spacer(Modifier.width(8.dp))
-                Text("استيراد ملف .onnx محلي والتحقق بـ SHA-256", color = StudioAccent)
+                Text("استيراد موديل فصل .onnx والتحقق بـ SHA-256", color = StudioAccent)
+            }
+        }
+
+        item {
+            OutlinedButton(
+                onClick = onImportSileroVad,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp),
+                border = BorderStroke(1.dp, if (!sileroVadPath.isNullOrBlank()) StudioAccent else StudioOutline),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(Icons.Outlined.Memory, contentDescription = null, tint = if (!sileroVadPath.isNullOrBlank()) StudioAccent else StudioTextSecondary)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (!sileroVadPath.isNullOrBlank()) "✅ Silero VAD جاهز (كلام / فيديو)" else "استيراد silero_vad.onnx (اختياري لوضع الكلام)",
+                    color = if (!sileroVadPath.isNullOrBlank()) StudioAccent else MaterialTheme.colorScheme.onBackground
+                )
             }
         }
 
@@ -663,10 +835,10 @@ private fun ModelSpecCard(spec: ModelSpec) {
 private fun InfoTab(padding: PaddingValues) {
     val phases = listOf(
         "Phase 0 — التحقق من موديلات UVR5 + اختبار 20ث" to "مكتمل ✅",
-        "Phase 1 — واجهة Dark Studio + استيراد + APK" to "مكتمل ✅",
-        "Phase 2 — KissFFT (BSD-3) + ChunkedMdxRunner + Resume" to "مكتمل ✅",
-        "Phase 3 — Mixer + A/B + Headroom + WAV / M4A" to "مكتمل ✅",
-        "Phase 4 — Smart Gap Remover (Undo/Redo/Preview)" to "مكتمل ✅",
+        "Phase 1 — واجهة Dark Studio + أيقونة + APK" to "مكتمل ✅",
+        "Phase 2 — KissFFT (BSD-3) + ProcessingService + Resume" to "مكتمل ✅",
+        "Phase 3 — Mixer + A/B + MediaStore + Share + Stems" to "مكتمل ✅",
+        "Phase 4 — Smart Gap Remover + Silero VAD + معاينة متتابعة" to "مكتمل ✅",
         "Phase 5 — MP4 Stream Copy (القص الدقيق مؤجل)" to "الأساس جاهز",
         "Phase 6 — HTDemucs / Ensemble تجريبي / GTCRN" to "مؤجل",
         "Phase 7 — قياسات MediaTek الفعلية والنشر" to "التالي بعد الـ APK"

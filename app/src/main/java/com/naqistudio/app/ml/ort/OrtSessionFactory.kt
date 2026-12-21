@@ -2,7 +2,9 @@ package com.naqistudio.app.ml.ort
 
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.providers.NNAPIFlags
 import java.io.File
+import java.util.EnumSet
 
 enum class OrtProviderChoice {
     /** Baseline portable CPU execution. */
@@ -11,8 +13,18 @@ enum class OrtProviderChoice {
     /** Recommended starting point to benchmark on Android ARM64 (MediaTek included). */
     XNNPACK,
 
-    /** Optional accelerator test — must be benchmarked per model/device before enabling by default. */
+    /** Optional accelerator test with FP16 relaxation — must be benchmarked per device/model. */
     NNAPI
+}
+
+/**
+ * Offline speed/quality presets controlling STFT chunk overlap.
+ * Lower overlap cuts inference time by ~20-25% while keeping Hann crossfade smooth.
+ */
+enum class SeparationPreset(val overlapRatio: Float, val labelAr: String) {
+    FAST(0.08f, "سريع (0.08)"),
+    BALANCED(0.15f, "متوازن (0.15)"),
+    QUALITY(0.25f, "نقاء (0.25)")
 }
 
 data class OrtSessionResult(
@@ -23,7 +35,7 @@ data class OrtSessionResult(
 
 /**
  * Creates ONNX Runtime sessions with explicit provider choice and safe CPU fallback
- * so Phase 2 can benchmark CPU vs XNNPACK vs NNAPI on real MediaTek/Android 16 hardware.
+ * so we can benchmark CPU vs XNNPACK vs NNAPI (FP16) on real MediaTek/Android 16 hardware.
  */
 object OrtSessionFactory {
 
@@ -43,10 +55,13 @@ object OrtSessionFactory {
             when (preferred) {
                 OrtProviderChoice.CPU -> Unit
                 OrtProviderChoice.XNNPACK -> {
-                    // Pass thread count to XNNPACK itself to avoid oversubscribing CPU cores.
                     options.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
                 }
-                OrtProviderChoice.NNAPI -> options.addNnapi()
+                OrtProviderChoice.NNAPI -> {
+                    // Enable FP16 relaxation for faster mobile GPU/NPU execution on MediaTek.
+                    // Intentionally omit CPU_DISABLED so unsupported ops fall back cleanly.
+                    options.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+                }
             }
             OrtSessionResult(
                 session = env.createSession(modelFile.absolutePath, options),
@@ -70,8 +85,6 @@ object OrtSessionFactory {
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             setIntraOpNumThreads(intraOpThreads.coerceIn(1, 8))
             if (lowMemoryMode) {
-                // Proven in Phase 0: default ORT CPU arena caused `bad allocation` on Chunk 2
-                // under ~3.2 GB free RAM; disabling arena + mem pattern prevents OOM spikes.
                 setCPUArenaAllocator(false)
                 setMemoryPatternOptimization(false)
             }

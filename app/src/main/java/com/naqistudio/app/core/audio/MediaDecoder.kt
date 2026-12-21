@@ -24,6 +24,7 @@ data class DecodedAudioInfo(
 /**
  * Streaming audio decoder (`MediaExtractor` + `MediaCodec`) writing interleaved
  * little-endian float32 PCM directly to disk so long tracks never spike RAM.
+ * Supports optional `[trimStartMs, trimEndMs]` windowing before separation.
  */
 object MediaDecoder {
 
@@ -33,6 +34,8 @@ object MediaDecoder {
         context: Context,
         uri: Uri,
         outputPcmFile: File,
+        trimStartMs: Long = 0L,
+        trimEndMs: Long? = null,
         onProgress: (Float) -> Unit = {}
     ): DecodedAudioInfo = withContext(Dispatchers.IO) {
         val extractor = MediaExtractor()
@@ -52,6 +55,12 @@ object MediaDecoder {
                 0L
             }
 
+            val startUs = (trimStartMs.coerceAtLeast(0L)) * 1000L
+            val endUs = trimEndMs?.takeIf { it > trimStartMs }?.times(1000L)
+            if (startUs > 0L) {
+                extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            }
+
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(inputFormat, null, null, 0)
             codec.start()
@@ -68,6 +77,7 @@ object MediaDecoder {
             }
             var encoding = android.media.AudioFormat.ENCODING_PCM_16BIT
             var totalSamples = 0L
+            val spanUs = ((endUs ?: durationUs) - startUs).coerceAtLeast(1L)
 
             outputPcmFile.parentFile?.mkdirs()
             BufferedOutputStream(FileOutputStream(outputPcmFile), 64 * 1024).use { out ->
@@ -81,21 +91,17 @@ object MediaDecoder {
                         if (inIdx >= 0) {
                             val inBuf = codec.getInputBuffer(inIdx) ?: continue
                             val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
+                            val ptsUs = extractor.sampleTime
+                            if (sampleSize < 0 || (endUs != null && ptsUs > endUs + 50_000L)) {
                                 codec.queueInputBuffer(
-                                    inIdx,
-                                    0,
-                                    0,
-                                    0L,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                    inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
                                 )
                                 sawInputEos = true
                             } else {
-                                val ptsUs = extractor.sampleTime
                                 codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
                                 extractor.advance()
-                                if (durationUs > 0L && ptsUs >= 0L) {
-                                    onProgress((ptsUs.toFloat() / durationUs).coerceIn(0f, 1f))
+                                if (ptsUs >= startUs) {
+                                    onProgress(((ptsUs - startUs).toFloat() / spanUs).coerceIn(0f, 1f))
                                 }
                             }
                         }
@@ -119,11 +125,15 @@ object MediaDecoder {
                         }
                         outIdx >= 0 -> {
                             val outBuf = codec.getOutputBuffer(outIdx)
+                            val ptsUs = bufferInfo.presentationTimeUs
                             if (outBuf != null && bufferInfo.size > 0) {
-                                outBuf.position(bufferInfo.offset)
-                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                val written = writePcmBufferAsFloat32(outBuf, encoding, out)
-                                totalSamples += written
+                                val withinStart = ptsUs >= startUs || startUs == 0L
+                                val withinEnd = endUs == null || ptsUs <= endUs
+                                if (withinStart && withinEnd) {
+                                    outBuf.position(bufferInfo.offset)
+                                    outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                    totalSamples += writePcmBufferAsFloat32(outBuf, encoding, out)
+                                }
                             }
                             codec.releaseOutputBuffer(outIdx, false)
                             if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -171,9 +181,7 @@ object MediaDecoder {
         } else {
             val count = le.remaining() / 2
             val floatBuf = ByteBuffer.allocate(count * 4).order(ByteOrder.LITTLE_ENDIAN)
-            repeat(count) {
-                floatBuf.putFloat(le.short / 32768.0f)
-            }
+            repeat(count) { floatBuf.putFloat(le.short / 32768.0f) }
             out.write(floatBuf.array())
             count
         }

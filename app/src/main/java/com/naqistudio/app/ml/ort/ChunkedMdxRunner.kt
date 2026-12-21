@@ -55,6 +55,7 @@ class ChunkedMdxRunner(
         outVocalsWav: File,
         outInstrumentalWav: File,
         preferredProvider: OrtProviderChoice = OrtProviderChoice.XNNPACK,
+        overlapOverride: Float? = null,
         shouldStop: () -> Boolean = { false },
         onProgress: (completedChunks: Int, totalChunks: Int, provider: OrtProviderChoice) -> Unit = { _, _, _ -> }
     ): SeparationResult {
@@ -78,8 +79,9 @@ class ChunkedMdxRunner(
         }
 
         require(targetTotalFrames <= Int.MAX_VALUE) { "Track exceeds supported frame count" }
+        val effectiveOverlap = (overlapOverride ?: spec.overlapRatio).coerceIn(0f, 0.75f)
         val totalFramesInt = targetTotalFrames.toInt()
-        val starts = ChunkPlanner.planStarts(totalFramesInt, chunkFrames, spec.overlapRatio)
+        val starts = ChunkPlanner.planStarts(totalFramesInt, chunkFrames, effectiveOverlap)
         val fadeWindow = ChunkPlanner.hannFadeWindow(chunkFrames)
 
         val accumFile = File(workDir, "${jobId}_primary_accum.f32")

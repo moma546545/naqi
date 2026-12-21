@@ -96,4 +96,22 @@ class GapRemoverTest {
             listOf(voc, inst, vocOut, instOut).forEach { it.delete() }
         }
     }
+
+    @Test
+    fun selectedGapSegmentsAndStatsSupportCutMuteAndSpeedUp() {
+        val list = listOf(
+            KeepSegment(0L, 1000L, SegmentAction.KEEP),
+            KeepSegment(1000L, 3000L, SegmentAction.CUT),
+            KeepSegment(3000L, 5000L, SegmentAction.MUTE),
+            KeepSegment(5000L, 9000L, SegmentAction.SPEED_UP)
+        )
+        val gaps = GapRemoverEngine.selectedGapSegments(list)
+        assertEquals(3, gaps.size)
+
+        val stats = GapRemoverEngine.computeStats(list, speedUpFactor = 2.0f)
+        assertEquals(3, stats.gapCount)
+        // CUT removes 2000ms, MUTE removes 0ms, SPEED_UP 2x on 4000ms removes 2000ms => 4000ms total
+        assertEquals(4000L, stats.totalRemovedMs)
+        assertEquals(5000L, stats.keptDurationMs)
+    }
 }
