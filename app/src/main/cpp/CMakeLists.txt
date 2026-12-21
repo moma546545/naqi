@@ -7,7 +7,6 @@ include(FetchContent)
 FetchContent_Declare(
     kissfft
     URL https://github.com/mborgerding/kissfft/archive/refs/tags/131.2.0.tar.gz
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_Populate(kissfft)
 
