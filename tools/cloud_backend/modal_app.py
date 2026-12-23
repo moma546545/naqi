@@ -30,6 +30,9 @@ APP_NAME = "naqi-studio-backend"
 MODEL_CACHE_DIR = "/models"
 MAX_UPLOAD_BYTES = 120 * 1024 * 1024  # 120 MB safety limit
 
+DEREVERB_MODEL = "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt"
+DEREVERB_FALLBACK = "UVR-DeEcho-DeReverb.pth"
+
 SUPPORTED_MODELS: dict[str, dict[str, str]] = {
     "mdx23c_instvoc_hq": {
         "filename": "MDX23C-8KFFT-InstVoc_HQ.ckpt",
@@ -88,7 +91,7 @@ class SeparatorService:
         return self.separator
 
     @modal.method()
-    def run_separation(self, audio_bytes: bytes, input_suffix: str, model_id: str) -> bytes:
+    def run_separation(self, audio_bytes: bytes, input_suffix: str, model_id: str, apply_dereverb: bool = False) -> bytes:
         spec = SUPPORTED_MODELS.get(model_id)
         if spec is None:
             raise ValueError(f"Unsupported model_id: {model_id}")
@@ -123,6 +126,32 @@ class SeparatorService:
                     vocals_path, inst_path = wavs[0], wavs[1]
                 else:
                     raise RuntimeError(f"Expected 2 stems, got: {outputs}")
+
+            if apply_dereverb:
+                for candidate in (DEREVERB_MODEL, DEREVERB_FALLBACK):
+                    try:
+                        sub = out_dir / "dereverb"
+                        sub.mkdir(exist_ok=True)
+                        dsep = self._get_separator(candidate)
+                        dsep.output_dir = str(sub)
+                        outs = dsep.separate(str(vocals_path))
+                        found = None
+                        for name in outs:
+                            dp = Path(name)
+                            if not dp.is_absolute():
+                                dp = sub / dp
+                            if any(k in dp.name.lower() for k in ("no_reverb", "noreverb", "dry")):
+                                found = dp
+                                break
+                        if found is None:
+                            dwavs = sorted(sub.glob("*.wav"))
+                            if dwavs:
+                                found = dwavs[0]
+                        if found is not None:
+                            vocals_path = found
+                            break
+                    except Exception as exc:
+                        print(f"Dereverb candidate {candidate} skipped: {exc}")
 
             zip_path = tmp / "stems.zip"
             with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
@@ -167,12 +196,14 @@ def web_app():
     async def separate(
         file: UploadFile = File(...),
         model_id: str = Form("mdx23c_instvoc_hq"),
+        dereverb: str = Form("false"),
         authorization: str | None = Header(default=None),
     ):
         verify_token(authorization)
         if model_id not in SUPPORTED_MODELS:
             raise HTTPException(status_code=400, detail=f"Unsupported model_id: {model_id}")
 
+        apply_dereverb = dereverb.strip().lower() in ("1", "true", "yes")
         data = await file.read()
         if not data:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
@@ -180,7 +211,7 @@ def web_app():
             raise HTTPException(status_code=413, detail="File exceeds 120 MB limit.")
 
         suffix = Path(file.filename or "input.wav").suffix.lower() or ".wav"
-        zip_bytes = SeparatorService().run_separation.remote(data, suffix, model_id)
+        zip_bytes = SeparatorService().run_separation.remote(data, suffix, model_id, apply_dereverb)
         return Response(
             content=zip_bytes,
             media_type="application/zip",

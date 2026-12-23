@@ -7,7 +7,7 @@ lifecycle = "2.8.7"
 composeBom = "2025.02.00"
 coroutines = "1.9.0"
 serializationJson = "1.7.3"
-onnxruntime = "1.20.0"
+media3 = "1.5.1"
 junit = "4.13.2"
 
 [libraries]
@@ -28,7 +28,9 @@ androidx-compose-material-icons-extended = { group = "androidx.compose.material"
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "serializationJson" }
 
-onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntime" }
+androidx-media3-common = { group = "androidx.media3", name = "media3-common", version.ref = "media3" }
+androidx-media3-effect = { group = "androidx.media3", name = "media3-effect", version.ref = "media3" }
+androidx-media3-transformer = { group = "androidx.media3", name = "media3-transformer", version.ref = "media3" }
 
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
