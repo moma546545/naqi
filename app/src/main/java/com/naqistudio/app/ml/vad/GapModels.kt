@@ -40,7 +40,11 @@ data class GapDetectorConfig(
     val preserveBreaths: Boolean = true,
     val maxBreathMs: Long = 650L,
     val defaultGapAction: SegmentAction = SegmentAction.CUT,
-    val speedUpFactor: Float = 2.0f
+    val speedUpFactor: Float = 2.0f,
+    /** Dual stem detection: compares `Vocals` energy against `Instrumental` to catch reverb-bleed interludes. */
+    val useDualStemRatio: Boolean = true,
+    /** Minimum `vocalsDb - instDb` ratio (dB) required when music is active (`instDb > -45 dB`). */
+    val vocalOverInstMinDb: Float = -6f
 )
 
 data class GapStats(

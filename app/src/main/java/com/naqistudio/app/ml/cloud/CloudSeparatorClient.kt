@@ -16,8 +16,10 @@ import java.util.UUID
 import java.util.zip.ZipInputStream
 
 data class CloudSeparationResult(
-    val vocalsWav: File,
-    val instrumentalWav: File,
+    val jobId: String,
+    val vocalsFile: File,
+    val instrumentalFile: File,
+    val extraStemFiles: Map<String, File> = emptyMap(),
     val elapsedMs: Long
 )
 
@@ -25,7 +27,8 @@ data class CloudSeparationResult(
  * Hardened async job client (`POST /jobs` -> poll `GET /jobs/{id}` -> download `/result`):
  * - Uses exact `setFixedLengthStreamingMode` instead of chunked upload (avoids Cloudflare/ISP resets).
  * - Uses `Connection: close` to prevent stale keep-alive sockets on Android.
- * - Retries transient `Connection reset` / 502 / 503 errors during polling & downloads.
+ * - Retries transient `Connection reset` / 502 / 503 errors during upload, polling & downloads.
+ * - Supports 2-stem, 4-stem (`htdemucs_ft`), and 6-stem (`htdemucs_6s`) bundles plus presets & quality.
  */
 object CloudSeparatorClient {
 
@@ -61,27 +64,34 @@ object CloudSeparatorClient {
         throw (lastError ?: IOException("تعذّر الاتصال بالسيرفر."))
     }
 
-    suspend fun separateOnline(
+    suspend fun submitJob(
         config: CloudConfig,
         audioFile: File,
         uploadFilename: String,
-        outVocalsWav: File,
-        outInstrumentalWav: File,
         onStatus: (String) -> Unit = {}
-    ): CloudSeparationResult = withContext(Dispatchers.IO) {
-        val startMs = System.currentTimeMillis()
+    ): String = withContext(Dispatchers.IO) {
         val base = CloudConfig.normalizeServerUrl(config.serverUrl)
         val token = config.apiToken.trim()
         require(base.startsWith("https://") || base.startsWith("http://")) { "أدخل رابط السيرفر أولاً." }
         require(token.isNotBlank()) { "أدخل API Token أولاً." }
         require(audioFile.exists() && audioFile.length() > 0L) { "الملف الصوتي غير موجود." }
+        submitJobWithRetry(base, token, config, audioFile, uploadFilename, onStatus)
+    }
 
-        val jobId = submitJobWithRetry(base, token, config, audioFile, uploadFilename, onStatus)
-
-        val maxWaitMs = 15 * 60 * 1000L
+    suspend fun pollAndDownloadJob(
+        serverUrl: String,
+        apiToken: String,
+        jobId: String,
+        workDir: File,
+        startedAtMs: Long = System.currentTimeMillis(),
+        onStatus: (String) -> Unit = {}
+    ): CloudSeparationResult = withContext(Dispatchers.IO) {
+        val base = CloudConfig.normalizeServerUrl(serverUrl)
+        val token = apiToken.trim()
+        val maxWaitMs = 20 * 60 * 1000L
         var consecutiveNetErrors = 0
-        while (System.currentTimeMillis() - startMs < maxWaitMs) {
-            delay(2000L)
+
+        while (System.currentTimeMillis() - startedAtMs < maxWaitMs) {
             val statusJson = try {
                 val res = pollJob(base, token, jobId)
                 consecutiveNetErrors = 0
@@ -102,21 +112,25 @@ object CloudSeparatorClient {
                 "queued" -> onStatus("في الطابور… (${elapsedS}s)")
                 "loading_model" -> onStatus("تحميل الموديل على GPU… (${elapsedS}s)")
                 "separating" -> onStatus("جاري الفصل على GPU… (${elapsedS}s)")
+                "retrying_low_vram" -> onStatus("ضبط الذاكرة التلقائي (batch=1)… (${elapsedS}s)")
                 "dereverb" -> onStatus("إزالة الصدى… (${elapsedS}s)")
-                "packing" -> onStatus("تجهيز الملفات… (${elapsedS}s)")
+                "packing" -> onStatus("تجهيز المسارات… (${elapsedS}s)")
                 "done" -> {
                     val label = sizeMb?.let { "جاري تنزيل المسارات (${"%.1f".format(it)} MB)…" } ?: "جاري تنزيل المسارات…"
                     onStatus(label)
-                    val (vOut, iOut) = downloadWithRetry(base, token, jobId, outVocalsWav, outInstrumentalWav, onStatus)
+                    val bundle = downloadWithRetry(base, token, jobId, workDir, onStatus)
                     return@withContext CloudSeparationResult(
-                        vocalsWav = vOut,
-                        instrumentalWav = iOut,
-                        elapsedMs = System.currentTimeMillis() - startMs
+                        jobId = jobId,
+                        vocalsFile = bundle.vocalsFile,
+                        instrumentalFile = bundle.instrumentalFile,
+                        extraStemFiles = bundle.extraStems,
+                        elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
                     )
                 }
                 "failed" -> error(statusJson.optString("error", "فشل الفصل على السيرفر."))
                 else -> onStatus("جاري المعالجة ($status)… (${elapsedS}s)")
             }
+            delay(2000L)
         }
         error("انتهى وقت الانتظار على السيرفر.")
     }
@@ -157,12 +171,15 @@ object CloudSeparatorClient {
         val safeName = uploadFilename.replace("\"", "_")
 
         val headerBytes = buildString {
-            append("--$boundary$crlf")
-            append("Content-Disposition: form-data; name=\"model_id\"$crlf$crlf")
-            append("${config.selectedModelId}$crlf")
-            append("--$boundary$crlf")
-            append("Content-Disposition: form-data; name=\"dereverb\"$crlf$crlf")
-            append("${config.applyDereverb}$crlf")
+            fun appendField(name: String, value: String) {
+                append("--$boundary$crlf")
+                append("Content-Disposition: form-data; name=\"$name\"$crlf$crlf")
+                append("$value$crlf")
+            }
+            appendField("model_id", config.selectedModelId)
+            appendField("dereverb", config.applyDereverb.toString())
+            appendField("preset", config.selectedPresetId)
+            appendField("quality", config.selectedQualityId)
             append("--$boundary$crlf")
             append("Content-Disposition: form-data; name=\"file\"; filename=\"$safeName\"$crlf")
             append("Content-Type: application/octet-stream$crlf$crlf")
@@ -249,18 +266,23 @@ object CloudSeparatorClient {
         }
     }
 
+    private data class DownloadedBundle(
+        val vocalsFile: File,
+        val instrumentalFile: File,
+        val extraStems: Map<String, File>
+    )
+
     private suspend fun downloadWithRetry(
         base: String,
         token: String,
         jobId: String,
-        outVocalsWav: File,
-        outInstrumentalWav: File,
+        workDir: File,
         onStatus: (String) -> Unit
-    ): Pair<File, File> {
+    ): DownloadedBundle {
         var lastError: Throwable? = null
         for (attempt in 1..3) {
             try {
-                return downloadAndExtract(base, token, jobId, outVocalsWav, outInstrumentalWav, onStatus)
+                return downloadAndExtract(base, token, jobId, workDir, onStatus)
             } catch (e: IOException) {
                 lastError = e
                 if (attempt < 3) {
@@ -276,10 +298,9 @@ object CloudSeparatorClient {
         base: String,
         token: String,
         jobId: String,
-        outVocalsWav: File,
-        outInstrumentalWav: File,
+        workDir: File,
         onStatus: (String) -> Unit
-    ): Pair<File, File> {
+    ): DownloadedBundle {
         val conn = (URL("$base/jobs/$jobId/result").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 30_000
@@ -297,22 +318,29 @@ object CloudSeparatorClient {
                 error("فشل تنزيل النتيجة ($code): ${errBody.take(180)}")
             }
 
-            outVocalsWav.parentFile?.mkdirs()
+            workDir.mkdirs()
             var vocalsFile: File? = null
             var instFile: File? = null
+            val extraStems = linkedMapOf<String, File>()
 
             ZipInputStream(conn.inputStream).use { zis ->
                 val buf = ByteArray(64 * 1024)
                 while (true) {
                     val entry = zis.nextEntry ?: break
                     val lower = entry.name.lowercase()
-                    val ext = lower.substringAfterLast('.', "wav").takeIf { it.length in 2..4 } ?: "wav"
-                    val target = when {
-                        lower.contains("vocal") -> File(outVocalsWav.parentFile, "vocals_dl.$ext").also { vocalsFile = it }
-                        lower.contains("instrument") -> File(outInstrumentalWav.parentFile, "inst_dl.$ext").also { instFile = it }
+                    val ext = lower.substringAfterLast('.', "mp3").takeIf { it.length in 2..4 } ?: "mp3"
+                    val stemKey = when {
+                        lower.contains("instrument") || lower.contains("no_vocal") -> "instrumental"
+                        lower.contains("vocal") -> "vocals"
+                        lower.contains("drum") -> "drums"
+                        lower.contains("bass") -> "bass"
+                        lower.contains("guitar") -> "guitar"
+                        lower.contains("piano") -> "piano"
+                        lower.contains("other") -> "other"
                         else -> null
                     }
-                    if (target != null) {
+                    if (stemKey != null) {
+                        val target = File(workDir, "${stemKey}_dl.$ext")
                         var dlBytes = 0L
                         FileOutputStream(target).use { fos ->
                             while (true) {
@@ -322,16 +350,21 @@ object CloudSeparatorClient {
                                 dlBytes += read
                             }
                         }
-                        onStatus("تم تنزيل ${target.name} (${"%.1f".format(dlBytes / 1048576.0)} MB)")
+                        when (stemKey) {
+                            "vocals" -> vocalsFile = target
+                            "instrumental" -> instFile = target
+                            else -> extraStems[stemKey] = target
+                        }
+                        onStatus("تم تنزيل $stemKey (${"%.1f".format(dlBytes / 1048576.0)} MB)")
                     }
                     zis.closeEntry()
                 }
             }
 
             val vOut = vocalsFile
-            val iOut = instFile
+            val iOut = instFile ?: extraStems["other"]
             check(vOut != null && iOut != null) { "الرد لا يحتوي على مسارات الصوت والموسيقى." }
-            return vOut to iOut
+            return DownloadedBundle(vOut, iOut, extraStems)
         } finally {
             conn.disconnect()
         }

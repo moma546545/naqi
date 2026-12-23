@@ -49,6 +49,11 @@ object GapRemoverEngine {
         return segments.filter { it.action != SegmentAction.KEEP }
     }
 
+    /** Returns only kept/sped segments (powers `Skip Gaps Live` preview jumping over red cuts). */
+    fun keptPreviewSegments(segments: List<KeepSegment>): List<KeepSegment> {
+        return segments.filter { it.action != SegmentAction.CUT }
+    }
+
     /**
      * Converts CUT/SPEED_UP into KEEP while leaving MUTE as silence so audio stays at
      * original duration before handing the muxed MP4 to Media3 Transformer for exact cuts.
@@ -76,14 +81,118 @@ object GapRemoverEngine {
         config: GapDetectorConfig,
         frameMs: Int = 20
     ): List<KeepSegment> {
-        val header = AudioGainUtils.readWavHeader(vocalsWav)
+        val (vocDbs, durationMs) = computeWavFrameDbs(vocalsWav, frameMs)
+        return RmsEnergyDetector.detectSegments(
+            frameDb = vocDbs,
+            frameMs = frameMs,
+            totalDurationMs = durationMs,
+            config = config
+        )
+    }
+
+    /**
+     * Dual-stem gap analysis comparing `Vocals` energy vs `Instrumental` energy per frame.
+     * Falls back cleanly to single-stem analysis if `instrumentalWav` is absent.
+     */
+    fun analyzeDualStemsWav(
+        vocalsWav: File,
+        instrumentalWav: File?,
+        config: GapDetectorConfig,
+        frameMs: Int = 20
+    ): List<KeepSegment> {
+        if (!config.useDualStemRatio || instrumentalWav == null || !instrumentalWav.exists()) {
+            return analyzeVocalsWav(vocalsWav, config, frameMs)
+        }
+        val (vocDbs, vocDur) = computeWavFrameDbs(vocalsWav, frameMs)
+        val (instDbs, _) = computeWavFrameDbs(instrumentalWav, frameMs)
+        return RmsEnergyDetector.detectSegmentsDual(
+            vocalsDb = vocDbs,
+            instDb = instDbs,
+            frameMs = frameMs,
+            totalDurationMs = vocDur,
+            config = config
+        )
+    }
+
+    /**
+     * Applies `-14 dBFS` RMS-proxy mastering normalization + `-0.5 dBFS` peak ceiling +
+     * smooth Fade In / Fade Out directly to a rendered PCM_16/FLOAT_32 WAV file.
+     */
+    fun applyMasteringToWavInPlace(
+        wavFile: File,
+        targetRmsDb: Float = -14f,
+        fadeInMs: Long = 350L,
+        fadeOutMs: Long = 600L
+    ): File {
+        val header = AudioGainUtils.readWavHeader(wavFile)
+        val (rmsDb, peak) = AudioGainUtils.measureWavRmsAndPeak(wavFile)
+        val gain = AudioGainUtils.computeRmsNormalizeGain(rmsDb, peak, targetRmsDb = targetRmsDb)
+        val totalFrames = header.totalFrames
+        if (totalFrames <= 0L) return wavFile
+
+        val sr = header.sampleRateHz
+        val ch = header.channels
+        val fadeInFrames = ((fadeInMs.coerceAtLeast(0L) * sr) / 1000L).coerceAtMost(totalFrames / 2)
+        val fadeOutFrames = ((fadeOutMs.coerceAtLeast(0L) * sr) / 1000L).coerceAtMost(totalFrames / 2)
+        val blockFrames = 16 * 1024
+        val buf = ByteArray(blockFrames * header.bytesPerFrame)
+        val tmpOut = File(wavFile.parentFile, "${wavFile.name}.master.tmp")
+
+        WavWriter(tmpOut, sr, ch, WavWriter.Format.PCM_16).use { writer ->
+            RandomAccessFile(wavFile, "r").use { raf ->
+                raf.seek(header.dataOffset)
+                var framePos = 0L
+                while (framePos < totalFrames) {
+                    val toReadFrames = minOf(blockFrames.toLong(), totalFrames - framePos).toInt()
+                    val toReadBytes = toReadFrames * header.bytesPerFrame
+                    val read = raf.read(buf, 0, toReadBytes)
+                    if (read <= 0) break
+                    val framesRead = read / header.bytesPerFrame
+                    val sampleCount = framesRead * ch
+                    val floats = FloatArray(sampleCount)
+                    val le = ByteBuffer.wrap(buf, 0, read).order(ByteOrder.LITTLE_ENDIAN)
+                    if (header.audioFormat == 3) {
+                        repeat(sampleCount) { floats[it] = le.float }
+                    } else {
+                        repeat(sampleCount) { floats[it] = le.short / 32768.0f }
+                    }
+                    for (f in 0 until framesRead) {
+                        val absFrame = framePos + f
+                        var env = gain
+                        if (fadeInFrames > 0L && absFrame < fadeInFrames) {
+                            env *= absFrame.toFloat() / fadeInFrames.toFloat()
+                        }
+                        val fromEnd = totalFrames - 1L - absFrame
+                        if (fadeOutFrames > 0L && fromEnd < fadeOutFrames) {
+                            env *= fromEnd.toFloat() / fadeOutFrames.toFloat()
+                        }
+                        val base = f * ch
+                        for (c in 0 until ch) {
+                            floats[base + c] = (floats[base + c] * env).coerceIn(-1.0f, 1.0f)
+                        }
+                    }
+                    writer.writeSamples(floats)
+                    framePos += framesRead
+                }
+            }
+        }
+        wavFile.delete()
+        if (!tmpOut.renameTo(wavFile)) {
+            tmpOut.copyTo(wavFile, overwrite = true)
+            tmpOut.delete()
+        }
+        return wavFile
+    }
+
+    private fun computeWavFrameDbs(wavFile: File, frameMs: Int): Pair<FloatArray, Long> {
+        val header = AudioGainUtils.readWavHeader(wavFile)
         val totalFrames = header.totalFrames.toInt()
         val windowFrames = maxOf(1, (header.sampleRateHz * frameMs) / 1000)
         val numWindows = maxOf(1, (totalFrames + windowFrames - 1) / windowFrames)
         val frameDbs = FloatArray(numWindows) { -120f }
 
         val readBuf = ByteArray(windowFrames * header.bytesPerFrame)
-        RandomAccessFile(vocalsWav, "r").use { raf ->
+        RandomAccessFile(wavFile, "r").use { raf ->
             raf.seek(header.dataOffset)
             for (w in 0 until numWindows) {
                 val read = raf.read(readBuf)
@@ -100,13 +209,7 @@ object GapRemoverEngine {
                 frameDbs[w] = db.firstOrNull() ?: -120f
             }
         }
-
-        return RmsEnergyDetector.detectSegments(
-            frameDb = frameDbs,
-            frameMs = frameMs,
-            totalDurationMs = header.durationMs,
-            config = config
-        )
+        return frameDbs to header.durationMs
     }
 
     /**

@@ -1,5 +1,6 @@
 package com.naqistudio.app.data
 
+import com.naqistudio.app.core.audio.AudioGainUtils
 import com.naqistudio.app.ml.vad.KeepSegment
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -18,8 +19,23 @@ data class StudioProject(
     val originalWavPath: String? = null,
     val segments: List<KeepSegment> = emptyList(),
     val isJumpcutOnly: Boolean = false,
+    val presetId: String = "standard",
+    val extraStems: Map<String, String> = emptyMap(),
+    val mp3VocalsPath: String? = null,
+    val mp3InstPath: String? = null,
+    val extraStemsMp3: Map<String, String> = emptyMap(),
     val updatedAtEpochMs: Long = System.currentTimeMillis()
-)
+) {
+    fun diskSizeBytes(): Long {
+        val dir = File(vocalsWavPath).parentFile
+        return if (dir != null && dir.exists()) {
+            AudioGainUtils.folderSizeBytes(dir)
+        } else {
+            listOfNotNull(vocalsWavPath, instrumentalWavPath, originalWavPath, mp3VocalsPath, mp3InstPath)
+                .sumOf { File(it).takeIf(File::exists)?.length() ?: 0L }
+        }
+    }
+}
 
 /**
  * Lightweight atomic JSON project store (Phase 3).

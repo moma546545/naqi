@@ -1,8 +1,12 @@
 package com.naqistudio.app
 
 import com.naqistudio.app.ml.cloud.CloudConfig
+import com.naqistudio.app.ml.cloud.CloudPreset
+import com.naqistudio.app.ml.cloud.CloudQuality
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -24,5 +28,28 @@ class CloudConfigTest {
         assertTrue(ids.contains("mdx23c_instvoc_hq"))
         assertTrue(ids.contains("bs_roformer_317"))
         assertTrue(ids.contains("inst_hq_5"))
+    }
+
+    @Test
+    fun parsesValidAndRejectsInvalidQrPairingPayloads() {
+        val ok = CloudConfig.parseQrPayload("""{"url":"https://demo-tunnel.trycloudflare.com/","token":"abc123XYZ"}""")
+        assertNotNull(ok)
+        assertEquals("https://demo-tunnel.trycloudflare.com", ok!!.first)
+        assertEquals("abc123XYZ", ok.second)
+
+        assertNull(CloudConfig.parseQrPayload("not json at all"))
+        assertNull(CloudConfig.parseQrPayload("""{"url":"ftp://bad","token":"abc"}"""))
+        assertNull(CloudConfig.parseQrPayload("""{"url":"https://ok.trycloudflare.com","token":""}"""))
+    }
+
+    @Test
+    fun resolvesPresetsAndQualitiesWithSafeFallbacks() {
+        assertEquals(CloudPreset.ACAPELLA, CloudPreset.fromId("acapella"))
+        assertEquals(CloudPreset.STEMS4, CloudPreset.fromId("stems4"))
+        assertEquals(CloudPreset.STANDARD, CloudPreset.fromId("unknown"))
+
+        assertEquals(CloudQuality.FAST, CloudQuality.fromId("fast"))
+        assertEquals(CloudQuality.QUALITY, CloudQuality.fromId("quality"))
+        assertEquals(CloudQuality.BALANCED, CloudQuality.fromId("unknown"))
     }
 }

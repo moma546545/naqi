@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.VideoFile
@@ -73,10 +76,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.naqistudio.app.BuildConfig
 import com.naqistudio.app.R
+import com.naqistudio.app.core.audio.AudioGainUtils
 import com.naqistudio.app.core.audio.AudioImportMetadata
 import com.naqistudio.app.core.audio.MixerState
 import com.naqistudio.app.data.StudioProject
 import com.naqistudio.app.ml.cloud.CloudConfig
+import com.naqistudio.app.ml.cloud.CloudPreset
+import com.naqistudio.app.ml.cloud.CloudQuality
 import com.naqistudio.app.ml.vad.GapDetectorConfig
 import com.naqistudio.app.ml.vad.KeepSegment
 import com.naqistudio.app.ui.studio.StudioScreen
@@ -124,16 +130,24 @@ fun MainScreen(
     onCloudConfigChange: (CloudConfig) -> Unit,
     cloudTestMessage: String?,
     onTestCloudHealth: () -> Unit,
+    onScanServerQr: () -> Unit,
+    cacheSizeBytes: Long,
+    cacheMessage: String?,
+    onClearCache: () -> Unit,
+    onRefreshStorage: () -> Unit,
     separationState: SeparationUiState,
     savedProjects: List<StudioProject>,
+    projectSizes: Map<String, Long>,
     activeProject: StudioProject?,
-    waveformPeaks: FloatArray,
+    vocalsPeaks: FloatArray,
+    instrumentalPeaks: FloatArray,
     durationMs: Long,
     positionMs: Long,
     isPlaying: Boolean,
     mixerState: MixerState,
     segments: List<KeepSegment>,
     gapConfig: GapDetectorConfig,
+    masteringEnabled: Boolean,
     canUndo: Boolean,
     canRedo: Boolean,
     exportMessage: String?,
@@ -150,15 +164,20 @@ fun MainScreen(
     onSeekMs: (Long) -> Unit,
     onMixerChange: (MixerState) -> Unit,
     onGapConfigChange: (GapDetectorConfig) -> Unit,
+    onMasteringToggle: (Boolean) -> Unit,
     onAnalyzeGaps: () -> Unit,
     onTapSegmentIndex: (Int) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onPreviewSelectedGaps: () -> Unit,
+    onPreviewAfterCuts: () -> Unit,
     onExportWav: () -> Unit,
     onExportM4a: () -> Unit,
     onExportVocalsOnly: () -> Unit,
     onExportInstrumentalOnly: () -> Unit,
+    onExportVocalsMp3: () -> Unit,
+    onExportInstrumentalMp3: () -> Unit,
+    onExportExtraStem: (stemKey: String, asMp3: Boolean) -> Unit,
     onExportVideo: () -> Unit,
     onShareLastExport: () -> Unit
 ) {
@@ -177,7 +196,7 @@ fun MainScreen(
                     ) {
                         Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineSmall)
                         Surface(
-                            onClick = { showSettings = true },
+                            onClick = { onRefreshStorage(); showSettings = true },
                             color = if (serverReady) StudioAccentMuted else StudioAmber.copy(alpha = 0.16f),
                             shape = RoundedCornerShape(999.dp)
                         ) {
@@ -202,7 +221,7 @@ fun MainScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { showSettings = true }) {
+                    IconButton(onClick = { onRefreshStorage(); showSettings = true }) {
                         Icon(Icons.Outlined.Settings, contentDescription = "الإعدادات")
                     }
                 }
@@ -218,7 +237,7 @@ fun MainScreen(
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
-                    onClick = { onSelectTab(1) },
+                    onClick = { onRefreshStorage(); onSelectTab(1) },
                     icon = { Icon(Icons.Outlined.LibraryMusic, null) },
                     label = { Text("المكتبة") }
                 )
@@ -251,13 +270,14 @@ fun MainScreen(
                 separationState = separationState,
                 onPickAudio = onPickAudio,
                 onPickVideo = onPickVideo,
-                onOpenSettings = { showSettings = true },
+                onOpenSettings = { onRefreshStorage(); showSettings = true },
                 onStartSeparation = onStartSeparation,
                 onStartJumpcutOnly = onStartJumpcutOnly
             )
             1 -> LibraryTab(
                 padding = padding,
                 projects = savedProjects,
+                projectSizes = projectSizes,
                 onOpenProject = onOpenProject,
                 onRenameProject = onRenameProject,
                 onDeleteProject = onDeleteProject
@@ -265,13 +285,15 @@ fun MainScreen(
             else -> StudioScreen(
                 padding = padding,
                 project = activeProject,
-                waveformPeaks = waveformPeaks,
+                vocalsPeaks = vocalsPeaks,
+                instrumentalPeaks = instrumentalPeaks,
                 durationMs = durationMs,
                 positionMs = positionMs,
                 isPlaying = isPlaying,
                 mixerState = mixerState,
                 segments = segments,
                 gapConfig = gapConfig,
+                masteringEnabled = masteringEnabled,
                 canUndo = canUndo,
                 canRedo = canRedo,
                 exportMessage = exportMessage,
@@ -281,15 +303,20 @@ fun MainScreen(
                 onSeekMs = onSeekMs,
                 onMixerChange = onMixerChange,
                 onGapConfigChange = onGapConfigChange,
+                onMasteringToggle = onMasteringToggle,
                 onAnalyzeGaps = onAnalyzeGaps,
                 onTapSegmentIndex = onTapSegmentIndex,
                 onUndo = onUndo,
                 onRedo = onRedo,
                 onPreviewSelectedGaps = onPreviewSelectedGaps,
+                onPreviewAfterCuts = onPreviewAfterCuts,
                 onExportWav = onExportWav,
                 onExportM4a = onExportM4a,
                 onExportVocalsOnly = onExportVocalsOnly,
                 onExportInstrumentalOnly = onExportInstrumentalOnly,
+                onExportVocalsMp3 = onExportVocalsMp3,
+                onExportInstrumentalMp3 = onExportInstrumentalMp3,
+                onExportExtraStem = onExportExtraStem,
                 onExportVideo = onExportVideo,
                 onShareLastExport = onShareLastExport
             )
@@ -306,8 +333,12 @@ fun MainScreen(
             SettingsSheetContent(
                 config = cloudConfig,
                 testMessage = cloudTestMessage,
+                cacheSizeBytes = cacheSizeBytes,
+                cacheMessage = cacheMessage,
                 onSave = onCloudConfigChange,
                 onTest = onTestCloudHealth,
+                onScanQr = onScanServerQr,
+                onClearCache = onClearCache,
                 onDone = { showSettings = false }
             )
         }
@@ -338,6 +369,8 @@ private fun NewSeparationTab(
     onStartSeparation: () -> Unit,
     onStartJumpcutOnly: () -> Unit
 ) {
+    val activePreset = cloudConfig.preset
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -346,7 +379,6 @@ private fun NewSeparationTab(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(vertical = 12.dp)
     ) {
-        // 3 clean rounded import tiles
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 ImportTile(Modifier.weight(1f), Icons.Outlined.AudioFile, "صوت", onPickAudio)
@@ -362,7 +394,6 @@ private fun NewSeparationTab(
             item { Text(importError, color = StudioRed, style = MaterialTheme.typography.bodySmall) }
         }
 
-        // Batch Queue Mode Card
         if (batchItems.isNotEmpty()) {
             item {
                 Card(
@@ -400,7 +431,6 @@ private fun NewSeparationTab(
                 }
             }
         } else if (importedMedia != null) {
-            // Single File Card + optional Trim
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = StudioSurface),
@@ -418,7 +448,6 @@ private fun NewSeparationTab(
                                 Text(formatDuration(importedMedia.durationMs), style = MaterialTheme.typography.bodySmall)
                             }
                         }
-
                         if (importedMedia.durationMs > 2000L) {
                             val maxMs = importedMedia.durationMs.toFloat()
                             val s = trimStartMs.toFloat().coerceIn(0f, maxMs)
@@ -435,40 +464,66 @@ private fun NewSeparationTab(
             }
         }
 
-        // Model + De-Reverb selector
+        // One-Tap Presets + Model + Server Quality selector
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = StudioSurface),
                 border = BorderStroke(1.dp, StudioOutline),
                 shape = RoundedCornerShape(20.dp)
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                        CloudConfig.supportedModels.forEach { m ->
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("الوضع", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(CloudPreset.entries) { preset ->
                             FilterChip(
-                                selected = cloudConfig.selectedModelId == m.id,
-                                onClick = { onCloudConfigChange(cloudConfig.copy(selectedModelId = m.id)) },
-                                label = { Text(m.label, maxLines = 1) },
-                                modifier = Modifier.weight(1f)
+                                selected = activePreset == preset,
+                                onClick = { onCloudConfigChange(cloudConfig.copy(selectedPresetId = preset.id)) },
+                                label = { Text(preset.label, maxLines = 1) }
                             )
                         }
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("إزالة الصدى (De-Reverb)", style = MaterialTheme.typography.bodyMedium)
-                        Switch(
-                            checked = cloudConfig.applyDereverb,
-                            onCheckedChange = { onCloudConfigChange(cloudConfig.copy(applyDereverb = it)) }
-                        )
+
+                    if (activePreset == CloudPreset.STANDARD) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            CloudConfig.supportedModels.forEach { m ->
+                                FilterChip(
+                                    selected = cloudConfig.selectedModelId == m.id,
+                                    onClick = { onCloudConfigChange(cloudConfig.copy(selectedModelId = m.id)) },
+                                    label = { Text(m.label, maxLines = 1) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("إزالة الصدى (De-Reverb)", style = MaterialTheme.typography.bodyMedium)
+                            Switch(
+                                checked = cloudConfig.applyDereverb,
+                                onCheckedChange = { onCloudConfigChange(cloudConfig.copy(applyDereverb = it)) }
+                            )
+                        }
+                    } else {
+                        Text(activePreset.hint, style = MaterialTheme.typography.bodySmall, color = StudioAccent)
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        CloudQuality.entries.forEach { q ->
+                            FilterChip(
+                                selected = cloudConfig.selectedQualityId == q.id,
+                                onClick = { onCloudConfigChange(cloudConfig.copy(selectedQualityId = q.id)) },
+                                label = { Text(q.label, maxLines = 1) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
             }
         }
 
-        if (!serverReady && batchItems.isNotEmpty() || (!serverReady && importedMedia != null)) {
+        if (!serverReady && (batchItems.isNotEmpty() || importedMedia != null)) {
             item {
                 OutlinedButton(
                     onClick = onOpenSettings,
@@ -476,14 +531,13 @@ private fun NewSeparationTab(
                     border = BorderStroke(1.dp, StudioAmber),
                     shape = RoundedCornerShape(16.dp)
                 ) {
-                    Icon(Icons.Outlined.Settings, null, tint = StudioAmber, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Outlined.QrCodeScanner, null, tint = StudioAmber, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("إعداد رابط السيرفر", color = StudioAmber)
+                    Text("اربط السيرفر (QR أو رابط)", color = StudioAmber)
                 }
             }
         }
 
-        // Action Buttons / Progress
         item {
             if (separationState.isRunning) {
                 Card(
@@ -579,6 +633,7 @@ private fun ImportTile(modifier: Modifier, icon: ImageVector, title: String, onC
 private fun LibraryTab(
     padding: PaddingValues,
     projects: List<StudioProject>,
+    projectSizes: Map<String, Long>,
     onOpenProject: (StudioProject) -> Unit,
     onRenameProject: (StudioProject, String) -> Unit,
     onDeleteProject: (StudioProject) -> Unit
@@ -599,12 +654,27 @@ private fun LibraryTab(
         return
     }
 
+    val totalBytes = projectSizes.values.sum()
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(vertical = 12.dp)
     ) {
+        item {
+            Text(
+                "${projects.size} مشاريع • ${AudioGainUtils.formatSizeMb(totalBytes)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = StudioTextSecondary
+            )
+        }
         items(projects, key = { it.id }) { proj ->
+            val sizeBytes = projectSizes[proj.id] ?: 0L
+            val badge = when {
+                proj.isJumpcutOnly -> "Auto-Jumpcut"
+                proj.presetId != CloudPreset.STANDARD.id -> CloudPreset.fromId(proj.presetId).label
+                else -> proj.modelId
+            }
             Card(
                 modifier = Modifier.fillMaxWidth().clickable { onOpenProject(proj) },
                 colors = CardDefaults.cardColors(containerColor = StudioSurface),
@@ -623,7 +693,7 @@ private fun LibraryTab(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(proj.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
                         Text(
-                            if (proj.isJumpcutOnly) "Auto-Jumpcut" else proj.modelId,
+                            if (sizeBytes > 0L) "$badge • ${AudioGainUtils.formatSizeMb(sizeBytes)}" else badge,
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
@@ -658,8 +728,12 @@ private fun LibraryTab(
 private fun SettingsSheetContent(
     config: CloudConfig,
     testMessage: String?,
+    cacheSizeBytes: Long,
+    cacheMessage: String?,
     onSave: (CloudConfig) -> Unit,
     onTest: () -> Unit,
+    onScanQr: () -> Unit,
+    onClearCache: () -> Unit,
     onDone: () -> Unit
 ) {
     var url by remember(config.serverUrl) { mutableStateOf(config.serverUrl) }
@@ -673,6 +747,19 @@ private fun SettingsSheetContent(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("إعدادات السيرفر", style = MaterialTheme.typography.headlineSmall)
+
+        Button(
+            onClick = onScanQr,
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = StudioAccentMuted),
+            border = BorderStroke(1.dp, StudioAccent),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Icon(Icons.Outlined.QrCodeScanner, null, tint = StudioAccent)
+            Spacer(Modifier.width(8.dp))
+            Text("مسح QR Code من Kaggle", color = StudioAccent, fontWeight = FontWeight.Bold)
+        }
+
         OutlinedTextField(
             value = url,
             onValueChange = { url = it; onSave(config.copy(serverUrl = it, apiToken = token)) },
@@ -705,6 +792,23 @@ private fun SettingsSheetContent(
         if (!testMessage.isNullOrBlank()) {
             Text(testMessage, style = MaterialTheme.typography.bodySmall, color = StudioAccent)
         }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                cacheMessage ?: "الكاش المؤقت: ${AudioGainUtils.formatSizeMb(cacheSizeBytes)}",
+                style = MaterialTheme.typography.bodySmall
+            )
+            TextButton(onClick = onClearCache) {
+                Icon(Icons.Outlined.CleaningServices, null, modifier = Modifier.size(16.dp), tint = StudioAmber)
+                Spacer(Modifier.width(4.dp))
+                Text("تنظيف الكاش", color = StudioAmber)
+            }
+        }
+
         Text(
             "نقي ستوديو ${BuildConfig.VERSION_NAME} • بدون إعلانات أو تتبع • تُحفظ بياناتك على جهازك فقط.",
             style = MaterialTheme.typography.bodySmall

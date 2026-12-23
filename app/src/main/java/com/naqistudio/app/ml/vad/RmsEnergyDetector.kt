@@ -49,14 +49,40 @@ object RmsEnergyDetector {
         frameMs: Int,
         totalDurationMs: Long,
         config: GapDetectorConfig
-    ): List<KeepSegment> {
-        if (totalDurationMs <= 0L || frameDb.isEmpty()) return emptyList()
+    ): List<KeepSegment> = detectSegmentsDual(
+        vocalsDb = frameDb,
+        instDb = null,
+        frameMs = frameMs,
+        totalDurationMs = totalDurationMs,
+        config = config
+    )
 
-        val active = BooleanArray(frameDb.size)
+    /**
+     * Dual-stem gap detection: combines `Vocals` hysteresis (`openDb`/`closeDb`) with
+     * `vocalsDb - instDb >= config.vocalOverInstMinDb` when music is playing loudly (`instDb > -45 dB`),
+     * preventing reverb bleed during loud instrumental solos from fooling the detector.
+     */
+    fun detectSegmentsDual(
+        vocalsDb: FloatArray,
+        instDb: FloatArray?,
+        frameMs: Int,
+        totalDurationMs: Long,
+        config: GapDetectorConfig
+    ): List<KeepSegment> {
+        if (totalDurationMs <= 0L || vocalsDb.isEmpty()) return emptyList()
+
+        val active = BooleanArray(vocalsDb.size)
         var inVoice = false
-        for (i in frameDb.indices) {
-            val db = frameDb[i]
-            inVoice = if (inVoice) db >= config.closeDb else db >= config.openDb
+        val hasInst = config.useDualStemRatio && instDb != null && instDb.isNotEmpty()
+        for (i in vocalsDb.indices) {
+            val vDb = vocalsDb[i]
+            val baseVoice = if (inVoice) vDb >= config.closeDb else vDb >= config.openDb
+            val ratioPass = if (hasInst && i < instDb!!.size && instDb[i] > -45f) {
+                (vDb - instDb[i]) >= config.vocalOverInstMinDb
+            } else {
+                true
+            }
+            inVoice = baseVoice && ratioPass
             active[i] = inVoice
         }
 

@@ -5,9 +5,12 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlin.math.log10
+import kotlin.math.pow
+import kotlin.math.sqrt
 
 /**
- * Streaming gain/headroom utilities.
+ * Streaming gain/headroom, mastering (-14 dBFS RMS proxy + fade in/out), and storage utilities.
  *
  * Added after Phase 0 found hot tracks (e.g. `mosafer_20s.wav`, peak=1.154) clip
  * when written directly to 16-bit PCM without headroom protection.
@@ -20,6 +23,124 @@ object AudioGainUtils {
             return 1.0f
         }
         return targetPeak / measuredPeak
+    }
+
+    /**
+     * Computes a safe linear mastering gain toward [targetRmsDb] (default -14 dBFS proxy for
+     * Reels/YouTube loudness), capped to at most +12 dB boost and keeping peak <= [maxPeak].
+     */
+    fun computeRmsNormalizeGain(
+        measuredRmsDb: Float,
+        measuredPeak: Float,
+        targetRmsDb: Float = -14f,
+        maxPeak: Float = 0.944f,
+        maxBoostDb: Float = 12f
+    ): Float {
+        if (!measuredRmsDb.isFinite() || measuredRmsDb <= -90f || !measuredPeak.isFinite() || measuredPeak <= 1e-6f) {
+            return 1.0f
+        }
+        val deltaDb = (targetRmsDb - measuredRmsDb).coerceIn(-18f, maxBoostDb)
+        val desiredGain = 10.0.pow(deltaDb / 20.0).toFloat()
+        val peakCapGain = maxPeak / measuredPeak
+        return minOf(desiredGain, peakCapGain).coerceAtLeast(0.05f)
+    }
+
+    /** Smooth linear fade-in at start and fade-out at end of an interleaved float buffer. */
+    fun applyFadeInOut(
+        samples: FloatArray,
+        channels: Int,
+        sampleRateHz: Int,
+        fadeInMs: Long,
+        fadeOutMs: Long
+    ) {
+        if (channels <= 0 || sampleRateHz <= 0) return
+        val totalFrames = samples.size / channels
+        if (totalFrames <= 1) return
+
+        val inFrames = ((fadeInMs.coerceAtLeast(0L) * sampleRateHz) / 1000L).toInt().coerceAtMost(totalFrames / 2)
+        for (f in 0 until inFrames) {
+            val g = f.toFloat() / inFrames
+            val base = f * channels
+            for (ch in 0 until channels) samples[base + ch] *= g
+        }
+        val outFrames = ((fadeOutMs.coerceAtLeast(0L) * sampleRateHz) / 1000L).toInt().coerceAtMost(totalFrames / 2)
+        for (f in 0 until outFrames) {
+            val g = f.toFloat() / outFrames
+            val base = (totalFrames - 1 - f) * channels
+            for (ch in 0 until channels) samples[base + ch] *= g
+        }
+    }
+
+    /** Returns `(rmsDb, peak)` across a PCM_16 or FLOAT_32 WAV file. */
+    fun measureWavRmsAndPeak(wavFile: File): Pair<Float, Float> {
+        val header = readWavHeader(wavFile)
+        val buffer = ByteArray(64 * 1024)
+        var peak = 0f
+        var sumSq = 0.0
+        var count = 0L
+        RandomAccessFile(wavFile, "r").use { raf ->
+            raf.seek(header.dataOffset)
+            var remaining = header.dataBytes
+            while (remaining > 0L) {
+                val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                val read = raf.read(buffer, 0, toRead)
+                if (read <= 0) break
+                val le = ByteBuffer.wrap(buffer, 0, read).order(ByteOrder.LITTLE_ENDIAN)
+                if (header.audioFormat == 3) {
+                    val floats = read / 4
+                    repeat(floats) {
+                        val s = le.float
+                        val a = abs(s)
+                        if (a > peak) peak = a
+                        sumSq += s.toDouble() * s.toDouble()
+                    }
+                    count += floats
+                } else {
+                    val shorts = read / 2
+                    repeat(shorts) {
+                        val s = le.short / 32768.0f
+                        val a = abs(s)
+                        if (a > peak) peak = a
+                        sumSq += s.toDouble() * s.toDouble()
+                    }
+                    count += shorts
+                }
+                remaining -= read.toLong()
+            }
+        }
+        val rms = if (count > 0L) sqrt(sumSq / count) else 0.0
+        val rmsDb = if (rms <= 1e-6) -120f else (20.0 * log10(rms)).toFloat()
+        return rmsDb to peak
+    }
+
+    /** Computes total size in bytes of a file or directory tree safely. */
+    fun folderSizeBytes(root: File?): Long {
+        if (root == null || !root.exists()) return 0L
+        if (root.isFile) return root.length()
+        var total = 0L
+        val stack = ArrayDeque<File>()
+        stack.addLast(root)
+        while (stack.isNotEmpty()) {
+            val cur = stack.removeLast()
+            val children = cur.listFiles() ?: continue
+            for (c in children) {
+                if (c.isFile) total += c.length() else if (c.isDirectory) stack.addLast(c)
+            }
+        }
+        return total
+    }
+
+    /** Deletes all children inside [dir] without removing [dir] itself; returns freed bytes. */
+    fun clearDirectoryContents(dir: File?): Long {
+        if (dir == null || !dir.exists() || !dir.isDirectory) return 0L
+        val before = folderSizeBytes(dir)
+        dir.listFiles()?.forEach { it.deleteRecursively() }
+        return before
+    }
+
+    fun formatSizeMb(bytes: Long): String {
+        val mb = bytes / 1048576.0
+        return if (mb >= 100.0) "${"%.0f".format(mb)} MB" else "${"%.1f".format(mb)} MB"
     }
 
     /** Measures max absolute amplitude across a float buffer. */

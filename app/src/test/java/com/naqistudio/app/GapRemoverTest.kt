@@ -129,4 +129,57 @@ class GapRemoverTest {
         assertFalse(GapRemoverEngine.requiresVideoReencode(listOf(KeepSegment(0L, 1000L, SegmentAction.MUTE))))
         assertTrue(GapRemoverEngine.requiresVideoReencode(emptyList(), tempo = 1.25f))
     }
+
+    @Test
+    fun dualStemDetectorCutsLoudMusicInterludeWithReverbBleed() {
+        val frameMs = 100
+        // 0..1s real singing (vocals -12 dB over inst -14 dB)
+        // 1..4s loud music solo with reverb bleed (vocals -24 dB, inst -10 dB => ratio -14 dB < -6 dB!)
+        // 4..5s real singing again (vocals -12 dB over inst -14 dB)
+        val vocDb = FloatArray(50) { if (it in 10..39) -24f else -12f }
+        val instDb = FloatArray(50) { if (it in 10..39) -10f else -14f }
+
+        val config = GapDetectorConfig(
+            openDb = -34f,
+            closeDb = -42f,
+            minGapMs = 1500L,
+            paddingBeforeMs = 100L,
+            paddingAfterMs = 100L,
+            preserveBreaths = false,
+            useDualStemRatio = true,
+            vocalOverInstMinDb = -6f
+        )
+
+        val dualSegs = RmsEnergyDetector.detectSegmentsDual(vocDb, instDb, frameMs, 5000L, config)
+        val dualCuts = dualSegs.filter { it.action == SegmentAction.CUT }
+        assertEquals("Dual detector should mark reverb-bleed solo as CUT", 1, dualCuts.size)
+
+        val keptPreview = GapRemoverEngine.keptPreviewSegments(dualSegs)
+        assertTrue(keptPreview.none { it.action == SegmentAction.CUT })
+
+        // Single-stem detector misses it because bleed (-24 dB) > openDb (-34 dB)
+        val singleSegs = RmsEnergyDetector.detectSegments(vocDb, frameMs, 5000L, config.copy(useDualStemRatio = false))
+        assertTrue(singleSegs.none { it.action == SegmentAction.CUT })
+    }
+
+    @Test
+    fun masteringNormalizesLevelAndAppliesSmoothFadeInOut() {
+        val wav = File.createTempFile("naqi_master_", ".wav")
+        try {
+            val sr = 16000
+            val frames = sr * 2
+            val quiet = FloatArray(frames * 2) { 0.05f } // ~ -26 dBFS
+            com.naqistudio.app.core.audio.WavWriter(wav, sr, 2).use { it.writeSamples(quiet) }
+
+            val (rmsBefore, peakBefore) = AudioGainUtils.measureWavRmsAndPeak(wav)
+            GapRemoverEngine.applyMasteringToWavInPlace(wav, targetRmsDb = -14f, fadeInMs = 200L, fadeOutMs = 200L)
+            val (rmsAfter, peakAfter) = AudioGainUtils.measureWavRmsAndPeak(wav)
+
+            assertTrue("Mastering should boost quiet audio RMS ($rmsBefore -> $rmsAfter)", rmsAfter > rmsBefore + 6f)
+            assertTrue("Mastering must keep peak <= 0.96 (was $peakAfter)", peakAfter <= 0.96f)
+            assertTrue("Peak should increase safely ($peakBefore -> $peakAfter)", peakAfter > peakBefore)
+        } finally {
+            wav.delete()
+        }
+    }
 }

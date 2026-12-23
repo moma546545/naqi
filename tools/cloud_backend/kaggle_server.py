@@ -1,24 +1,30 @@
 """Naqi Studio — Free No-Card GPU Backend for Kaggle Notebooks (1-Cell Copy & Paste).
 
-Async Job Queue architecture prevents Cloudflare HTTP 524 (100s timeout):
-  POST /jobs             -> uploads file, returns {"job_id": "..."} immediately
-  GET  /jobs/{id}        -> live status ("loading_model" | "separating" | "dereverb" | "done" | "failed")
-  GET  /jobs/{id}/result -> downloads compact MP3 320k stems.zip, then deletes temp files
+Features:
+- Async Job Queue (prevents Cloudflare HTTP 524 100s timeout):
+    POST /jobs             -> uploads file, returns {"job_id": "..."} immediately
+    GET  /jobs/{id}        -> live status ("queued" | "loading_model" | "separating" | "dereverb" | "packing" | "done" | "failed")
+    GET  /jobs/{id}/result -> downloads compact MP3 320k stems.zip, then deletes temp files
+- One-Tap AI Presets: standard, acapella, karaoke, podcast, stems4 (HTDemucs), stems6 (HTDemucs 6s)
+- Quality selector: fast (overlap=1, batch=2), balanced (overlap=2, batch=2), quality (overlap=4, batch=1)
+- Automatic CUDA OOM fallback (batch_size=2 -> batch_size=1, segment_size=128)
+- Scannable QR Code printed right inside Kaggle output for 1-second pairing in Naqi Studio Settings.
 
 How to run on Kaggle:
 1. Create a New Notebook on https://www.kaggle.com/code
 2. Session options: Accelerator = GPU T4 x2 (or GPU T4), Internet = ON
 3. Paste this entire file into ONE cell and click Run!
-4. Copy `Server URL` and `API Token` into Naqi Studio Settings (⚙️).
+4. Scan the printed QR Code (or copy URL & Token) inside Naqi Studio Settings.
 """
 
+import gc
+import json
 import os
 import re
 import secrets
 import shutil
 import socket
 import subprocess
-import tempfile
 import threading
 import time
 import uuid
@@ -33,6 +39,7 @@ subprocess.run(
         "uvicorn>=0.30",
         "python-multipart>=0.0.12",
         "audio-separator[gpu]>=0.24",
+        "qrcode[pil]>=7.4",
     ],
     check=True,
 )
@@ -51,6 +58,7 @@ if not cloudflared_bin.exists():
     cloudflared_bin.chmod(0o755)
 
 import onnxruntime as ort
+import qrcode
 import torch
 import uvicorn
 from audio_separator.separator import Separator
@@ -81,13 +89,37 @@ SUPPORTED_MODELS = {
         "filename": "UVR-MDX-NET-Inst_HQ_5.onnx",
         "label": "Inst_HQ_5",
     },
+    "htdemucs_ft": {
+        "filename": "htdemucs_ft.yaml",
+        "label": "HTDemucs 4-Stem",
+    },
+    "htdemucs_6s": {
+        "filename": "htdemucs_6s.yaml",
+        "label": "HTDemucs 6-Stem",
+    },
+}
+
+PRESET_CONFIGS = {
+    "standard": {"model_id": None, "force_dereverb": False, "multi_stem": False},
+    "acapella": {"model_id": "bs_roformer_317", "force_dereverb": True, "multi_stem": False},
+    "karaoke": {"model_id": "inst_hq_5", "force_dereverb": False, "multi_stem": False},
+    "podcast": {"model_id": "mdx23c_instvoc_hq", "force_dereverb": True, "multi_stem": False},
+    "stems4": {"model_id": "htdemucs_ft", "force_dereverb": False, "multi_stem": True},
+    "stems6": {"model_id": "htdemucs_6s", "force_dereverb": False, "multi_stem": True},
+}
+
+QUALITY_PARAMS = {
+    "fast": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 2, "overlap": 1, "pitch_shift": 0},
+    "balanced": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 2, "overlap": 2, "pitch_shift": 0},
+    "quality": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 1, "overlap": 4, "pitch_shift": 0},
+    "low_vram": {"segment_size": 128, "override_model_segment_size": True, "batch_size": 1, "overlap": 1, "pitch_shift": 0},
 }
 
 DEREVERB_MODEL = "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt"
 DEREVERB_FALLBACK = "UVR-DeEcho-DeReverb.pth"
 
 _sep_lock = threading.Lock()
-_state = {"separator": None, "loaded_model": None}
+_state = {"separator": None, "loaded_model": None, "quality_key": None}
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict] = {}
 
@@ -102,97 +134,230 @@ def cleanup_job_dir(job_dir: Path) -> None:
     shutil.rmtree(job_dir, ignore_errors=True)
 
 
-def get_separator(model_filename: str) -> Separator:
-    if _state["separator"] is None:
+def is_oom_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("out of memory", "cudnn_status_alloc_failed", "cuda error: memory"))
+
+
+def release_cuda_cache() -> None:
+    gc.collect()
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def get_separator(model_filename: str, quality_key: str = "balanced") -> Separator:
+    params = QUALITY_PARAMS.get(quality_key, QUALITY_PARAMS["balanced"])
+    if _state["separator"] is None or _state["quality_key"] != quality_key:
+        _state["separator"] = None
+        _state["loaded_model"] = None
+        release_cuda_cache()
         _state["separator"] = Separator(
             model_file_dir=MODEL_CACHE_DIR,
             output_format="MP3",
             output_bitrate="320k",
             use_autocast=True,
             normalization_threshold=0.94,
-            mdxc_params={"segment_size": 256, "override_model_segment_size": False, "batch_size": 2, "overlap": 2, "pitch_shift": 0},
+            mdxc_params=dict(params),
+            demucs_params={
+                "segment_size": 6 if quality_key == "low_vram" else 10,
+                "shifts": 2 if quality_key == "quality" else 1,
+                "overlap": 0.25,
+                "segments_enabled": True,
+            },
         )
+        _state["quality_key"] = quality_key
     if _state["loaded_model"] != model_filename:
         t0 = time.time()
-        print(f"[MODEL] Loading {model_filename} ...")
+        print(f"[MODEL] Loading {model_filename} (profile={quality_key}) ...")
         _state["separator"].load_model(model_filename=model_filename)
         _state["loaded_model"] = model_filename
         print(f"[MODEL] Loaded in {time.time() - t0:.1f}s")
     return _state["separator"]
 
 
-def run_dereverb_pass(vocals_path: Path, out_dir: Path) -> Path:
+def apply_output_dir(sep: Separator, out_dir: Path) -> None:
+    sep.output_dir = str(out_dir)
+    if getattr(sep, "model_instance", None) is not None:
+        sep.model_instance.output_dir = str(out_dir)
+
+
+def resolve_output_file(raw_name: str, out_dir: Path) -> Path:
+    p = Path(raw_name)
+    if p.is_absolute() and p.exists():
+        return p
+    for base in (out_dir, Path.cwd()):
+        candidate = base / p.name
+        if candidate.exists():
+            return candidate
+        rel = base / p
+        if rel.exists():
+            return rel
+    return out_dir / p.name
+
+
+def separate_with_oom_fallback(
+    model_filename: str,
+    input_path: Path,
+    out_dir: Path,
+    quality_key: str,
+    job_id: str,
+) -> tuple[list[Path], str]:
+    try:
+        sep = get_separator(model_filename, quality_key)
+        apply_output_dir(sep, out_dir)
+        outs = sep.separate(str(input_path))
+        return [resolve_output_file(name, out_dir) for name in outs], quality_key
+    except RuntimeError as exc:
+        if not is_oom_error(exc) or quality_key == "low_vram":
+            raise
+        print(f"[JOB {job_id}] CUDA OOM on profile={quality_key}; retrying automatically with batch_size=1 (low_vram)...")
+        set_job(job_id, status="retrying_low_vram")
+        _state["separator"] = None
+        _state["loaded_model"] = None
+        release_cuda_cache()
+        sep = get_separator(model_filename, "low_vram")
+        apply_output_dir(sep, out_dir)
+        outs = sep.separate(str(input_path))
+        return [resolve_output_file(name, out_dir) for name in outs], "low_vram"
+
+
+def run_dereverb_pass(vocals_path: Path, out_dir: Path, quality_key: str, job_id: str, cleanup_list: list[Path]) -> Path:
     for candidate in (DEREVERB_MODEL, DEREVERB_FALLBACK):
         try:
             sub = out_dir / "dereverb"
             sub.mkdir(exist_ok=True)
-            sep = get_separator(candidate)
-            sep.output_dir = str(sub)
-            outs = sep.separate(str(vocals_path))
-            for name in outs:
-                p = Path(name)
-                if not p.is_absolute():
-                    p = sub / p
-                if any(k in p.name.lower() for k in ("no_reverb", "noreverb", "dry")):
+            resolved, _ = separate_with_oom_fallback(candidate, vocals_path, sub, quality_key, job_id)
+            cleanup_list.extend(resolved)
+            for p in resolved:
+                if p.exists() and any(k in p.name.lower() for k in ("no_reverb", "noreverb", "dry")):
                     return p
-            found = sorted(sub.glob("*.mp3")) or sorted(sub.glob("*.wav"))
-            if found:
-                return found[0]
+            existing = [p for p in resolved if p.exists()]
+            if existing:
+                return existing[0]
         except Exception as exc:
             print(f"[DEREVERB] {candidate} skipped: {exc}")
     return vocals_path
 
 
-def process_job_worker(job_id: str, in_path: Path, model_id: str, apply_dereverb: bool) -> None:
+def mix_instrumental_with_ffmpeg(non_vocal_paths: list[Path], out_mp3: Path) -> Path | None:
+    existing = [p for p in non_vocal_paths if p.exists()]
+    if not existing:
+        return None
+    if len(existing) == 1:
+        shutil.copy2(existing[0], out_mp3)
+        return out_mp3
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    for p in existing:
+        cmd.extend(["-i", str(p)])
+    inputs_label = "".join(f"[{i}:a]" for i in range(len(existing)))
+    filter_expr = f"{inputs_label}amix=inputs={len(existing)}:duration=longest:normalize=0,alimiter=limit=0.95"
+    cmd.extend(["-filter_complex", filter_expr, "-c:a", "libmp3lame", "-b:a", "320k", str(out_mp3)])
+    subprocess.run(cmd, check=True)
+    return out_mp3 if out_mp3.exists() else None
+
+
+def classify_stem_name(filename: str) -> str | None:
+    low = filename.lower()
+    if "no_vocal" in low or "instrument" in low:
+        return "instrumental"
+    if "vocal" in low:
+        return "vocals"
+    if "drum" in low:
+        return "drums"
+    if "bass" in low:
+        return "bass"
+    if "guitar" in low:
+        return "guitar"
+    if "piano" in low:
+        return "piano"
+    if "other" in low:
+        return "other"
+    return None
+
+
+def process_job_worker(
+    job_id: str,
+    in_path: Path,
+    model_id: str,
+    preset_id: str,
+    quality_key: str,
+    apply_dereverb: bool,
+) -> None:
     job_dir = in_path.parent
     out_dir = job_dir / "out"
     out_dir.mkdir(exist_ok=True)
-    spec = SUPPORTED_MODELS[model_id]
+    preset = PRESET_CONFIGS.get(preset_id, PRESET_CONFIGS["standard"])
+    effective_model_id = preset["model_id"] or model_id
+    effective_dereverb = bool(apply_dereverb or preset["force_dereverb"])
+    is_multi_stem = bool(preset["multi_stem"])
+    spec = SUPPORTED_MODELS[effective_model_id]
+    all_resolved: list[Path] = []
+
     try:
         with _sep_lock:
             set_job(job_id, status="loading_model")
-            sep = get_separator(spec["filename"])
-
-            set_job(job_id, status="separating")
             t_sep = time.time()
-            sep.output_dir = str(out_dir)
-            outputs = sep.separate(str(in_path))
-            print(f"[JOB {job_id}] Separation took {time.time() - t_sep:.1f}s | outputs={outputs}")
+            set_job(job_id, status="separating")
+            resolved_outputs, used_profile = separate_with_oom_fallback(
+                spec["filename"], in_path, out_dir, quality_key, job_id
+            )
+            all_resolved.extend(resolved_outputs)
+            print(
+                f"[JOB {job_id}] Separation took {time.time() - t_sep:.1f}s "
+                f"| model={effective_model_id} | profile={used_profile} | outputs={[str(p) for p in resolved_outputs]}"
+            )
 
-            vocals_path = None
-            inst_path = None
-            for raw_name in outputs:
-                p = Path(raw_name)
-                if not p.is_absolute():
-                    p = out_dir / p
-                low = p.name.lower()
-                if "vocal" in low:
-                    vocals_path = p
-                elif "instrument" in low or "no_vocal" in low or "other" in low:
-                    inst_path = p
+            stems_map: dict[str, Path] = {}
+            for p in resolved_outputs:
+                if not p.exists():
+                    continue
+                key = classify_stem_name(p.name)
+                if key and key not in stems_map:
+                    stems_map[key] = p
 
-            if vocals_path is None or inst_path is None:
-                candidates = sorted(out_dir.glob("*.mp3")) or sorted(out_dir.glob("*.wav"))
-                if len(candidates) >= 2:
-                    vocals_path, inst_path = candidates[0], candidates[1]
-                else:
-                    raise RuntimeError(f"Expected 2 stems, got: {outputs}")
+            if is_multi_stem:
+                if "vocals" not in stems_map or len(stems_map) < 3:
+                    raise RuntimeError(f"Expected multi-stems, got: {[str(p) for p in resolved_outputs]}")
+                non_vocals = [p for k, p in stems_map.items() if k != "vocals" and k != "instrumental"]
+                if "instrumental" not in stems_map:
+                    inst_mix = mix_instrumental_with_ffmpeg(non_vocals, out_dir / "instrumental_mix.mp3")
+                    if inst_mix is not None:
+                        stems_map["instrumental"] = inst_mix
+            else:
+                if "vocals" not in stems_map or "instrumental" not in stems_map:
+                    existing = [p for p in resolved_outputs if p.exists()]
+                    if len(existing) >= 2:
+                        stems_map["vocals"] = existing[0]
+                        stems_map["instrumental"] = existing[1]
+                    else:
+                        raise RuntimeError(f"Expected 2 stems, got: {[str(p) for p in resolved_outputs]}")
 
-            if apply_dereverb:
+            if effective_dereverb and "vocals" in stems_map:
                 set_job(job_id, status="dereverb")
                 t_dr = time.time()
-                vocals_path = run_dereverb_pass(vocals_path, out_dir)
+                stems_map["vocals"] = run_dereverb_pass(
+                    stems_map["vocals"], out_dir, used_profile, job_id, all_resolved
+                )
                 print(f"[JOB {job_id}] De-reverb took {time.time() - t_dr:.1f}s")
 
         set_job(job_id, status="packing")
         zip_path = job_dir / "stems.zip"
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
-            zf.write(vocals_path, arcname=f"vocals{vocals_path.suffix.lower()}")
-            zf.write(inst_path, arcname=f"instrumental{inst_path.suffix.lower()}")
+            for key, path in stems_map.items():
+                if path.exists():
+                    zf.write(path, arcname=f"{key}{path.suffix.lower()}")
+
+        # Remove any stem files written to cwd so /kaggle/working stays spotless.
+        for p in set(all_resolved):
+            if p.parent == Path.cwd() and p.exists():
+                p.unlink(missing_ok=True)
 
         size_mb = zip_path.stat().st_size / 1048576
-        print(f"[JOB {job_id}] READY ({size_mb:.2f} MB)")
-        set_job(job_id, status="done", zip_path=str(zip_path), size_mb=round(size_mb, 2))
+        print(f"[JOB {job_id}] READY ({size_mb:.2f} MB) | stems={list(stems_map.keys())}")
+        set_job(job_id, status="done", zip_path=str(zip_path), size_mb=round(size_mb, 2), stems=list(stems_map.keys()))
         in_path.unlink(missing_ok=True)
     except Exception as exc:
         print(f"[JOB {job_id}] FAILED: {exc}")
@@ -218,6 +383,8 @@ def health():
         "backend": "kaggle-t4",
         "cuda": cuda_ok,
         "async_jobs": True,
+        "presets": list(PRESET_CONFIGS.keys()),
+        "qualities": ["fast", "balanced", "quality"],
         "models": [{"id": k, "label": v["label"]} for k, v in SUPPORTED_MODELS.items()],
     }
 
@@ -227,10 +394,18 @@ async def create_job(
     file: UploadFile = File(...),
     model_id: str = Form("mdx23c_instvoc_hq"),
     dereverb: str = Form("false"),
+    preset: str = Form("standard"),
+    quality: str = Form("balanced"),
     authorization: str | None = Header(default=None),
 ):
     verify_token(authorization)
-    if model_id not in SUPPORTED_MODELS:
+    preset_id = preset.strip().lower()
+    if preset_id not in PRESET_CONFIGS:
+        preset_id = "standard"
+    quality_key = quality.strip().lower()
+    if quality_key not in ("fast", "balanced", "quality"):
+        quality_key = "balanced"
+    if preset_id == "standard" and model_id not in SUPPORTED_MODELS:
         raise HTTPException(status_code=400, detail=f"Unsupported model_id: {model_id}")
 
     apply_dereverb = dereverb.strip().lower() in ("1", "true", "yes")
@@ -247,7 +422,10 @@ async def create_job(
     in_path = job_dir / f"input{suffix}"
     in_path.write_bytes(data)
 
-    print(f"[JOB {job_id}] Queued ({len(data) / 1048576:.2f} MB) | model={model_id} | dereverb={apply_dereverb}")
+    print(
+        f"[JOB {job_id}] Queued ({len(data) / 1048576:.2f} MB) "
+        f"| preset={preset_id} | model={model_id} | quality={quality_key} | dereverb={apply_dereverb}"
+    )
     with _jobs_lock:
         _jobs[job_id] = {
             "job_id": job_id,
@@ -256,11 +434,12 @@ async def create_job(
             "error": None,
             "size_mb": None,
             "zip_path": None,
+            "stems": [],
         }
 
     threading.Thread(
         target=process_job_worker,
-        args=(job_id, in_path, model_id, apply_dereverb),
+        args=(job_id, in_path, model_id, preset_id, quality_key, apply_dereverb),
         daemon=True,
     ).start()
 
@@ -279,6 +458,7 @@ def get_job_status(job_id: str, authorization: str | None = Header(default=None)
             "status": job["status"],
             "elapsed_s": round(time.time() - job["created_at"], 1),
             "size_mb": job["size_mb"],
+            "stems": job["stems"],
             "error": job["error"],
         }
 
@@ -298,13 +478,32 @@ def download_job_result(job_id: str, authorization: str | None = Header(default=
         raise HTTPException(status_code=404, detail="Result file missing.")
 
     def cleanup_later() -> None:
-        time.sleep(120)
+        time.sleep(180)
         with _jobs_lock:
             _jobs.pop(job_id, None)
         cleanup_job_dir(zip_path.parent)
 
     threading.Thread(target=cleanup_later, daemon=True).start()
     return FileResponse(str(zip_path), media_type="application/zip", filename="stems.zip")
+
+
+def show_pairing_qr(public_url: str, api_token: str) -> None:
+    payload = json.dumps({"url": public_url, "token": api_token}, separators=(",", ":"))
+    qr = qrcode.QRCode(border=2, box_size=6)
+    qr.add_data(payload)
+    qr.make(fit=True)
+    displayed_img = False
+    try:
+        from IPython.display import display  # type: ignore
+
+        img = qr.make_image(fill_color="black", back_color="white")
+        display(img)
+        displayed_img = True
+    except Exception:
+        pass
+    if not displayed_img:
+        print("\nScan this QR code in Naqi Studio Settings:")
+        qr.print_ascii(invert=True)
 
 
 def find_free_port(preferred: int = 8000) -> int:
@@ -343,13 +542,15 @@ try:
         m = url_pattern.search(line)
         if m and public_url is None:
             public_url = m.group(0)
-            print("\n" + "=" * 62)
-            print("  NAQI STUDIO — KAGGLE GPU SERVER IS READY! (No-524 Async)")
-            print("=" * 62)
+            print("\n" + "=" * 64)
+            print("  NAQI STUDIO — KAGGLE GPU SERVER READY! (v1.1 Presets + QR)")
+            print("=" * 64)
             print(f"  Server URL : {public_url}")
             print(f"  API Token  : {API_TOKEN}")
             print(f"  CUDA GPU   : {cuda_ok}")
-            print("=" * 62)
+            print(f"  Presets    : {', '.join(PRESET_CONFIGS.keys())}")
+            print("=" * 64)
+            show_pairing_qr(public_url, API_TOKEN)
             print("  Keep this cell running while using the app.\n")
 except KeyboardInterrupt:
     print("Stopping tunnel...")

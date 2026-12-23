@@ -1,6 +1,8 @@
 package com.naqistudio.app
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -16,8 +18,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescan.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescan.GmsBarcodeScanning
 import com.naqistudio.app.core.audio.AacM4aExporter
+import com.naqistudio.app.core.audio.AudioDecodeHelper
 import com.naqistudio.app.core.audio.AudioGainUtils
 import com.naqistudio.app.core.audio.AudioImportMetadata
 import com.naqistudio.app.core.audio.AudioImporter
@@ -26,16 +33,19 @@ import com.naqistudio.app.core.audio.MediaDecoder
 import com.naqistudio.app.core.audio.MixerState
 import com.naqistudio.app.core.audio.MultiTrackPlayer
 import com.naqistudio.app.core.audio.PublicExporter
-import com.naqistudio.app.core.audio.Resampler
 import com.naqistudio.app.core.audio.WavWriter
 import com.naqistudio.app.core.audio.WaveformExtractor
 import com.naqistudio.app.core.video.VideoAudioReplacer
 import com.naqistudio.app.core.video.VideoSegmentCutter
 import com.naqistudio.app.data.ProjectStore
 import com.naqistudio.app.data.StudioProject
+import com.naqistudio.app.ml.cloud.ActiveCloudJob
+import com.naqistudio.app.ml.cloud.ActiveJobStore
 import com.naqistudio.app.ml.cloud.CloudConfig
 import com.naqistudio.app.ml.cloud.CloudConfigStore
+import com.naqistudio.app.ml.cloud.CloudPreset
 import com.naqistudio.app.ml.cloud.CloudSeparatorClient
+import com.naqistudio.app.ml.cloud.JobWatchWorker
 import com.naqistudio.app.ml.vad.GapDetectionMode
 import com.naqistudio.app.ml.vad.GapDetectorConfig
 import com.naqistudio.app.ml.vad.GapHistory
@@ -50,15 +60,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var projectStore: ProjectStore
     private lateinit var cloudConfigStore: CloudConfigStore
+    private lateinit var activeJobStore: ActiveJobStore
 
     private var selectedTab by mutableIntStateOf(0)
     private var importedMedia by mutableStateOf<AudioImportMetadata?>(null)
@@ -72,16 +80,21 @@ class MainActivity : ComponentActivity() {
 
     private var cloudConfig by mutableStateOf(CloudConfig())
     private var cloudTestMessage by mutableStateOf<String?>(null)
+    private var cacheSizeBytes by mutableLongStateOf(0L)
+    private var cacheMessage by mutableStateOf<String?>(null)
     private var separationState by mutableStateOf(SeparationUiState())
 
     private var savedProjects by mutableStateOf<List<StudioProject>>(emptyList())
+    private var projectSizes by mutableStateOf<Map<String, Long>>(emptyMap())
     private var activeProject by mutableStateOf<StudioProject?>(null)
-    private var waveformPeaks by mutableStateOf(FloatArray(0))
+    private var vocalsPeaks by mutableStateOf(FloatArray(0))
+    private var instrumentalPeaks by mutableStateOf(FloatArray(0))
     private var durationMs by mutableLongStateOf(0L)
     private var positionMs by mutableLongStateOf(0L)
     private var isPlaying by mutableStateOf(false)
     private var mixerState by mutableStateOf(MixerState())
     private var gapConfig by mutableStateOf(GapDetectorConfig())
+    private var masteringEnabled by mutableStateOf(false)
     private val gapHistory = GapHistory(emptyList())
     private var segments by mutableStateOf<List<KeepSegment>>(emptyList())
     private var canUndo by mutableStateOf(false)
@@ -91,7 +104,9 @@ class MainActivity : ComponentActivity() {
     private var isStudioBusy by mutableStateOf(false)
 
     private var player: MultiTrackPlayer? = null
+    private var askedNotificationOnce = false
 
+    private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
     private val audioPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) { batchItems = emptyList(); handleMediaUri(uri) }
     }
@@ -108,10 +123,11 @@ class MainActivity : ComponentActivity() {
 
         projectStore = ProjectStore(File(filesDir, "projects"))
         cloudConfigStore = CloudConfigStore(this)
+        activeJobStore = ActiveJobStore(this)
         cloudConfig = cloudConfigStore.load()
-        savedProjects = projectStore.listAll()
+        refreshProjectsAndStorage()
 
-        handleIncomingShareIntent(intent)
+        handleIncomingIntent(intent)
 
         setContent {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -134,16 +150,24 @@ class MainActivity : ComponentActivity() {
                         onCloudConfigChange = { cfg -> cloudConfig = cfg; cloudConfigStore.save(cfg) },
                         cloudTestMessage = cloudTestMessage,
                         onTestCloudHealth = ::testCloudHealth,
+                        onScanServerQr = ::scanServerQr,
+                        cacheSizeBytes = cacheSizeBytes,
+                        cacheMessage = cacheMessage,
+                        onClearCache = ::clearAppCache,
+                        onRefreshStorage = ::refreshProjectsAndStorage,
                         separationState = separationState,
                         savedProjects = savedProjects,
+                        projectSizes = projectSizes,
                         activeProject = activeProject,
-                        waveformPeaks = waveformPeaks,
+                        vocalsPeaks = vocalsPeaks,
+                        instrumentalPeaks = instrumentalPeaks,
                         durationMs = durationMs,
                         positionMs = positionMs,
                         isPlaying = isPlaying,
                         mixerState = mixerState,
                         segments = segments,
                         gapConfig = gapConfig,
+                        masteringEnabled = masteringEnabled,
                         canUndo = canUndo,
                         canRedo = canRedo,
                         exportMessage = exportMessage,
@@ -160,15 +184,20 @@ class MainActivity : ComponentActivity() {
                         onSeekMs = ::seekToMs,
                         onMixerChange = { state -> mixerState = state; player?.updateMixer(state) },
                         onGapConfigChange = { gapConfig = it },
+                        onMasteringToggle = { masteringEnabled = it },
                         onAnalyzeGaps = ::analyzeGaps,
                         onTapSegmentIndex = ::toggleSegment,
                         onUndo = { syncGapHistory(gapHistory.undo()) },
                         onRedo = { syncGapHistory(gapHistory.redo()) },
                         onPreviewSelectedGaps = ::previewSelectedGaps,
+                        onPreviewAfterCuts = ::previewAfterCuts,
                         onExportWav = { exportAudio("mix_wav") },
                         onExportM4a = { exportAudio("mix_m4a") },
                         onExportVocalsOnly = { exportAudio("vocals_wav") },
                         onExportInstrumentalOnly = { exportAudio("inst_wav") },
+                        onExportVocalsMp3 = { exportRawStemMp3(activeProject?.mp3VocalsPath, "vocals") },
+                        onExportInstrumentalMp3 = { exportRawStemMp3(activeProject?.mp3InstPath, "instrumental") },
+                        onExportExtraStem = ::exportExtraStem,
                         onExportVideo = ::exportVideo,
                         onShareLastExport = ::shareLastExport
                     )
@@ -177,9 +206,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        JobWatchWorker.cancel(this)
+        refreshProjectsAndStorage()
+        val pending = activeJobStore.load()
+        if (pending != null && !separationState.isRunning) {
+            resumeActiveCloudJob(pending)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (activeJobStore.load() != null) {
+            JobWatchWorker.enqueue(this)
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleIncomingShareIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onDestroy() {
@@ -189,8 +235,18 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun handleIncomingShareIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val openProjectId = intent.getStringExtra(JobWatchWorker.EXTRA_OPEN_PROJECT_ID)
+        if (!openProjectId.isNullOrBlank()) {
+            val found = savedProjects.firstOrNull { it.id == openProjectId }
+                ?: projectStore.listAll().firstOrNull { it.id == openProjectId }
+            if (found != null) {
+                openProjectInStudio(found)
+                return
+            }
+        }
+        if (intent.action != Intent.ACTION_SEND) return
         val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
         } else {
@@ -198,6 +254,61 @@ class MainActivity : ComponentActivity() {
             intent.getParcelableExtra(Intent.EXTRA_STREAM)
         }
         if (uri != null) { batchItems = emptyList(); handleMediaUri(uri) }
+    }
+
+    private fun refreshProjectsAndStorage() {
+        lifecycleScope.launch {
+            val (list, sizes, cache) = withContext(Dispatchers.IO) {
+                val all = projectStore.listAll()
+                val sz = all.associate { it.id to it.diskSizeBytes() }
+                val c = AudioGainUtils.folderSizeBytes(cacheDir)
+                Triple(all, sz, c)
+            }
+            savedProjects = list
+            projectSizes = sizes
+            cacheSizeBytes = cache
+        }
+    }
+
+    private fun clearAppCache() {
+        lifecycleScope.launch {
+            val freed = withContext(Dispatchers.IO) { AudioGainUtils.clearDirectoryContents(cacheDir) }
+            cacheSizeBytes = 0L
+            cacheMessage = "تم تنظيف ${AudioGainUtils.formatSizeMb(freed)}"
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (askedNotificationOnce || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            askedNotificationOnce = true
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun scanServerQr() {
+        val options = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .enableAutoZoom()
+            .build()
+        val scanner = GmsBarcodeScanning.getClient(this, options)
+        scanner.startScan()
+            .addOnSuccessListener { barcode ->
+                val raw = barcode.rawValue.orEmpty()
+                val pair = CloudConfig.parseQrPayload(raw)
+                if (pair == null) {
+                    cloudTestMessage = "الـ QR غير صالح — امسح الكود من Kaggle"
+                } else {
+                    val updated = cloudConfig.copy(serverUrl = pair.first, apiToken = pair.second)
+                    cloudConfig = updated
+                    cloudConfigStore.save(updated)
+                    cloudTestMessage = "تم الربط بالـ QR — جاري الاختبار…"
+                    testCloudHealth()
+                }
+            }
+            .addOnFailureListener { e ->
+                cloudTestMessage = "تعذّر مسح الـ QR: ${e.localizedMessage}"
+            }
     }
 
     private fun handleMediaUri(uri: Uri) {
@@ -244,8 +355,9 @@ class MainActivity : ComponentActivity() {
         val media = importedMedia ?: return
         val cfg = cloudConfig
         val isTrimmed = media.durationMs > 2000L && (trimStartMs > 0L || trimEndMs < media.durationMs - 200L)
+        requestNotificationPermissionIfNeeded()
 
-        separationState = SeparationUiState(isRunning = true, progress = 0.1f, statusText = "جاري التجهيز…")
+        separationState = SeparationUiState(isRunning = true, progress = 0.08f, statusText = "جاري التجهيز…")
         lifecycleScope.launch {
             runCatching {
                 separateSingleMedia(
@@ -258,10 +370,32 @@ class MainActivity : ComponentActivity() {
                 }
             }.onSuccess { (project, elapsedMs) ->
                 separationState = SeparationUiState(isRunning = false, progress = 1f, statusText = "تم في ${"%.1f".format(elapsedMs / 1000f)} ثانية")
-                savedProjects = projectStore.listAll()
+                refreshProjectsAndStorage()
                 openProjectInStudio(project)
             }.onFailure { err ->
+                activeJobStore.clear()
                 separationState = SeparationUiState(isRunning = false, statusText = "خطأ: ${err.localizedMessage ?: err.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun resumeActiveCloudJob(active: ActiveCloudJob) {
+        val cfg = cloudConfig
+        if (!cfg.isConfigured || cfg.apiToken.isBlank()) return
+        separationState = SeparationUiState(isRunning = true, progress = 0.5f, statusText = "استئناف المهمة «${active.title}»…")
+        lifecycleScope.launch {
+            runCatching {
+                finalizeCloudJob(active, cfg) { status ->
+                    separationState = SeparationUiState(isRunning = true, progress = 0.6f, statusText = status)
+                }
+            }.onSuccess { (project, elapsedMs) ->
+                activeJobStore.clear()
+                separationState = SeparationUiState(isRunning = false, progress = 1f, statusText = "تم في ${"%.1f".format(elapsedMs / 1000f)} ثانية")
+                refreshProjectsAndStorage()
+                openProjectInStudio(project)
+            }.onFailure { err ->
+                activeJobStore.clear()
+                separationState = SeparationUiState(isRunning = false, statusText = "انتهت المهمة السابقة: ${err.localizedMessage}")
             }
         }
     }
@@ -269,6 +403,7 @@ class MainActivity : ComponentActivity() {
     private fun startBatchSeparation() {
         if (batchItems.isEmpty()) return
         val cfg = cloudConfig
+        requestNotificationPermissionIfNeeded()
         cancelBatchFlag.set(false)
         separationState = SeparationUiState(isRunning = true, progress = 0f, statusText = "بدء الدفعة…")
 
@@ -293,10 +428,11 @@ class MainActivity : ComponentActivity() {
                     succeeded++
                     updateBatchItem(i, BatchStatus.DONE)
                 }.onFailure { err ->
+                    activeJobStore.clear()
                     updateBatchItem(i, BatchStatus.FAILED, err.localizedMessage)
                 }
             }
-            savedProjects = projectStore.listAll()
+            refreshProjectsAndStorage()
             separationState = SeparationUiState(
                 isRunning = false,
                 progress = 1f,
@@ -322,14 +458,10 @@ class MainActivity : ComponentActivity() {
         onStatus: (String) -> Unit
     ): Pair<StudioProject, Long> {
         val isTrimmed = endMs != null || startMs > 0L
-        val jobId = "${media.displayName.hashCode()}_${cfg.selectedModelId}_${if (isTrimmed) "${startMs}_${endMs ?: "end"}" else "full"}"
-        val workDir = File(filesDir, "jobs/$jobId").apply { mkdirs() }
-        val vocWav = File(workDir, "vocals.wav")
-        val instWav = File(workDir, "instrumental.wav")
+        val projectId = "${media.displayName.hashCode()}_${cfg.selectedPresetId}_${cfg.selectedModelId}_${if (isTrimmed) "${startMs}_${endMs ?: "end"}" else "full"}"
+        val workDir = File(filesDir, "jobs/$projectId").apply { mkdirs() }
         val origWav = File(workDir, "original.wav")
 
-        // Fast path: for untrimmed audio files, upload the original compressed MP3/M4A directly!
-        // Skips heavy full-track decoding + shrinks upload size ~10x (e.g. 4 MB instead of 40 MB).
         val uploadFile: File
         val uploadFilename: String
         if (!media.hasVideoTrack && !isTrimmed) {
@@ -357,88 +489,132 @@ class MainActivity : ComponentActivity() {
             }
             onStatus("تحويل الملف للرفع…")
             withContext(Dispatchers.IO) {
-                writeResampledWav(pcmFile, origWav, decoded.sampleRateHz, decoded.channels, 44100)
+                AudioDecodeHelper.writeResampledWav(pcmFile, origWav, decoded.sampleRateHz, decoded.channels, 44100)
                 pcmFile.delete()
             }
             uploadFile = origWav
             uploadFilename = "${safeStem(media.displayName)}.wav"
         }
 
-        val res = CloudSeparatorClient.separateOnline(
-            config = cfg,
-            audioFile = uploadFile,
-            uploadFilename = uploadFilename,
-            outVocalsWav = vocWav,
-            outInstrumentalWav = instWav,
+        val remoteJobId = CloudSeparatorClient.submitJob(cfg, uploadFile, uploadFilename, onStatus)
+        val active = ActiveCloudJob(
+            jobId = remoteJobId,
+            projectId = projectId,
+            title = media.displayName,
+            sourceUri = media.uriString,
+            hasVideoTrack = media.hasVideoTrack,
+            modelId = cfg.selectedModelId,
+            presetId = cfg.selectedPresetId,
+            qualityId = cfg.selectedQualityId,
+            workDirPath = workDir.absolutePath,
+            origWavPath = origWav.absolutePath,
+            isTrimmed = isTrimmed,
+            startedAtMs = System.currentTimeMillis()
+        )
+        activeJobStore.save(active)
+
+        return finalizeCloudJob(active, cfg, onStatus).also {
+            activeJobStore.clear()
+        }
+    }
+
+    private suspend fun finalizeCloudJob(
+        active: ActiveCloudJob,
+        cfg: CloudConfig,
+        onStatus: (String) -> Unit
+    ): Pair<StudioProject, Long> {
+        val workDir = File(active.workDirPath).apply { mkdirs() }
+        val vocWav = File(workDir, "vocals.wav")
+        val instWav = File(workDir, "instrumental.wav")
+        val origWav = File(active.origWavPath)
+
+        val res = CloudSeparatorClient.pollAndDownloadJob(
+            serverUrl = cfg.serverUrl,
+            apiToken = cfg.apiToken,
+            jobId = active.jobId,
+            workDir = workDir,
+            startedAtMs = active.startedAtMs,
             onStatus = onStatus
         )
 
-        // Decode compressed MP3/M4A stems returned by server into local PCM_16 WAVs (fast, ~1s).
-        ensureWavStem(res.vocalsWav, vocWav, workDir, "voc_tmp.f32", onStatus)
-        ensureWavStem(res.instrumentalWav, instWav, workDir, "inst_tmp.f32", onStatus)
+        val vocMp3 = AudioDecodeHelper.ensureWavStem(
+            this, res.vocalsFile, vocWav, workDir, "voc_tmp.f32",
+            keepRawMp3Path = File(workDir, "vocals_src.mp3"),
+            onStatus = onStatus
+        )
+        val instMp3 = AudioDecodeHelper.ensureWavStem(
+            this, res.instrumentalFile, instWav, workDir, "inst_tmp.f32",
+            keepRawMp3Path = File(workDir, "instrumental_src.mp3"),
+            onStatus = onStatus
+        )
 
-        // Ensure original.wav exists for A/B comparison on the fast compressed-upload path.
+        val extraWavs = linkedMapOf<String, String>()
+        val extraMp3s = linkedMapOf<String, String>()
+        for ((stemKey, file) in res.extraStemFiles) {
+            val targetWav = File(workDir, "$stemKey.wav")
+            val savedMp3 = AudioDecodeHelper.ensureWavStem(
+                this, file, targetWav, workDir, "${stemKey}_tmp.f32",
+                keepRawMp3Path = File(workDir, "${stemKey}_src.mp3"),
+                onStatus = onStatus
+            )
+            extraWavs[stemKey] = targetWav.absolutePath
+            if (savedMp3 != null) extraMp3s[stemKey] = savedMp3.absolutePath
+        }
+
         if (!origWav.exists()) {
             onStatus("تجهيز مقارنة الأصلي (A/B)…")
             runCatching {
                 val pcmFile = File(workDir, "input.f32")
-                val decoded = MediaDecoder.decodeToFloatPcmFile(this, Uri.parse(media.uriString), pcmFile)
+                val decoded = MediaDecoder.decodeToFloatPcmFile(this, Uri.parse(active.sourceUri), pcmFile)
                 withContext(Dispatchers.IO) {
                     val vocSr = AudioGainUtils.readWavHeader(vocWav).sampleRateHz
-                    writeResampledWav(pcmFile, origWav, decoded.sampleRateHz, decoded.channels, vocSr)
+                    AudioDecodeHelper.writeResampledWav(pcmFile, origWav, decoded.sampleRateHz, decoded.channels, vocSr)
                     pcmFile.delete()
                 }
             }
         }
 
+        val detected = if (active.presetId == CloudPreset.PODCAST.id) {
+            onStatus("تحليل السكاتات تلقائياً…")
+            val podcastCfg = GapDetectorConfig(mode = GapDetectionMode.SPEECH_VIDEO, minGapMs = 800L)
+            gapConfig = podcastCfg
+            withContext(Dispatchers.IO) {
+                runCatching { GapRemoverEngine.analyzeDualStemsWav(vocWav, instWav, podcastCfg) }.getOrDefault(emptyList())
+            }
+        } else {
+            emptyList()
+        }
+
         val project = StudioProject(
-            id = jobId,
-            title = media.displayName,
-            sourceUri = media.uriString,
-            hasVideoTrack = media.hasVideoTrack && !isTrimmed,
-            modelId = cfg.selectedModelId,
+            id = active.projectId,
+            title = active.title,
+            sourceUri = active.sourceUri,
+            hasVideoTrack = active.hasVideoTrack && !active.isTrimmed,
+            modelId = active.modelId,
+            presetId = active.presetId,
             vocalsWavPath = vocWav.absolutePath,
             instrumentalWavPath = instWav.absolutePath,
-            originalWavPath = origWav.takeIf { it.exists() }?.absolutePath
+            originalWavPath = origWav.takeIf { it.exists() }?.absolutePath,
+            segments = detected,
+            extraStems = extraWavs,
+            mp3VocalsPath = vocMp3?.absolutePath,
+            mp3InstPath = instMp3?.absolutePath,
+            extraStemsMp3 = extraMp3s
         )
         withContext(Dispatchers.IO) { projectStore.save(project) }
         return project to res.elapsedMs
-    }
-
-    private suspend fun ensureWavStem(
-        downloaded: File,
-        targetWav: File,
-        workDir: File,
-        tempPcmName: String,
-        onStatus: (String) -> Unit
-    ) {
-        if (downloaded.extension.equals("wav", ignoreCase = true)) {
-            if (downloaded.absolutePath != targetWav.absolutePath) {
-                downloaded.copyTo(targetWav, overwrite = true)
-                downloaded.delete()
-            }
-            return
-        }
-        onStatus("فك ضغط ${downloaded.name}…")
-        val tmpPcm = File(workDir, tempPcmName)
-        val decoded = MediaDecoder.decodeToFloatPcmFile(this, Uri.fromFile(downloaded), tmpPcm)
-        withContext(Dispatchers.IO) {
-            writeResampledWav(tmpPcm, targetWav, decoded.sampleRateHz, decoded.channels, decoded.sampleRateHz)
-            tmpPcm.delete()
-            downloaded.delete()
-        }
     }
 
     /** Standalone Auto-Jumpcut — removes silences directly on device without contacting the server. */
     private fun startJumpcutOnly() {
         val media = importedMedia ?: return
         val isTrimmed = media.durationMs > 2000L && (trimStartMs > 0L || trimEndMs < media.durationMs - 200L)
-        val jobId = "${media.displayName.hashCode()}_jumpcut_${if (isTrimmed) "${trimStartMs}_${trimEndMs}" else "full"}"
+        val projectId = "${media.displayName.hashCode()}_jumpcut_${if (isTrimmed) "${trimStartMs}_${trimEndMs}" else "full"}"
         separationState = SeparationUiState(isRunning = true, progress = 0.2f, statusText = "جاري تجهيز الملف…")
 
         lifecycleScope.launch {
             runCatching {
-                val workDir = File(filesDir, "jobs/$jobId").apply { mkdirs() }
+                val workDir = File(filesDir, "jobs/$projectId").apply { mkdirs() }
                 val pcmFile = File(workDir, "input.f32")
                 val origWav = File(workDir, "original.wav")
                 val silentWav = File(workDir, "instrumental.wav")
@@ -448,14 +624,10 @@ class MainActivity : ComponentActivity() {
                     if (isTrimmed) trimStartMs else 0L,
                     if (isTrimmed) trimEndMs else null
                 ) { p ->
-                    separationState = SeparationUiState(
-                        isRunning = true,
-                        progress = p * 0.7f,
-                        statusText = "تجهيز الصوت: ${(p * 100).toInt()}%"
-                    )
+                    separationState = SeparationUiState(isRunning = true, progress = p * 0.7f, statusText = "تجهيز الصوت: ${(p * 100).toInt()}%")
                 }
                 withContext(Dispatchers.IO) {
-                    writeResampledWav(pcmFile, origWav, decoded.sampleRateHz, decoded.channels, 44100)
+                    AudioDecodeHelper.writeResampledWav(pcmFile, origWav, decoded.sampleRateHz, decoded.channels, 44100)
                     pcmFile.delete()
                     val hdr = AudioGainUtils.readWavHeader(origWav)
                     WavWriter(silentWav, hdr.sampleRateHz, hdr.channels).use { writer ->
@@ -469,14 +641,15 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                val cfg = GapDetectorConfig(mode = GapDetectionMode.SPEECH_VIDEO, minGapMs = 800L)
+                val cfg = GapDetectorConfig(mode = GapDetectionMode.SPEECH_VIDEO, minGapMs = 800L, useDualStemRatio = false)
                 val detected = withContext(Dispatchers.IO) { GapRemoverEngine.analyzeVocalsWav(origWav, cfg) }
                 val project = StudioProject(
-                    id = jobId,
+                    id = projectId,
                     title = media.displayName,
                     sourceUri = media.uriString,
                     hasVideoTrack = media.hasVideoTrack && !isTrimmed,
                     modelId = "jumpcut",
+                    presetId = "jumpcut",
                     vocalsWavPath = origWav.absolutePath,
                     instrumentalWavPath = silentWav.absolutePath,
                     originalWavPath = origWav.absolutePath,
@@ -488,7 +661,7 @@ class MainActivity : ComponentActivity() {
                 project
             }.onSuccess { project ->
                 separationState = SeparationUiState(isRunning = false)
-                savedProjects = projectStore.listAll()
+                refreshProjectsAndStorage()
                 openProjectInStudio(project)
             }.onFailure { err ->
                 separationState = SeparationUiState(isRunning = false, statusText = "خطأ: ${err.localizedMessage}")
@@ -518,24 +691,30 @@ class MainActivity : ComponentActivity() {
         syncGapHistory(gapHistory.current)
 
         lifecycleScope.launch {
-            waveformPeaks = withContext(Dispatchers.IO) { WaveformExtractor.extractPeaks(vocFile, targetBars = 180) }
+            val (vPeaks, iPeaks) = withContext(Dispatchers.IO) {
+                val vp = WaveformExtractor.extractPeaks(vocFile, targetBars = 240)
+                val ip = if (project.isJumpcutOnly) FloatArray(0) else WaveformExtractor.extractPeaks(instFile, targetBars = 240)
+                vp to ip
+            }
+            vocalsPeaks = vPeaks
+            instrumentalPeaks = iPeaks
         }
     }
 
     private fun renameProject(project: StudioProject, newTitle: String) {
         val updated = projectStore.rename(project.id, newTitle) ?: return
-        savedProjects = projectStore.listAll()
+        refreshProjectsAndStorage()
         if (activeProject?.id == project.id) activeProject = updated
     }
 
     private fun deleteProject(project: StudioProject) {
         if (activeProject?.id == project.id) {
             player?.close(); player = null; activeProject = null
-            waveformPeaks = FloatArray(0); segments = emptyList()
+            vocalsPeaks = FloatArray(0); instrumentalPeaks = FloatArray(0); segments = emptyList()
         }
         projectStore.delete(project.id)
         File(filesDir, "jobs/${project.id}").deleteRecursively()
-        savedProjects = projectStore.listAll()
+        refreshProjectsAndStorage()
     }
 
     private fun togglePlayback() {
@@ -557,7 +736,10 @@ class MainActivity : ComponentActivity() {
         exportMessage = "جاري التحليل…"
         lifecycleScope.launch {
             runCatching {
-                withContext(Dispatchers.IO) { GapRemoverEngine.analyzeVocalsWav(File(proj.vocalsWavPath), gapConfig) }
+                withContext(Dispatchers.IO) {
+                    val inst = if (proj.isJumpcutOnly) null else File(proj.instrumentalWavPath)
+                    GapRemoverEngine.analyzeDualStemsWav(File(proj.vocalsWavPath), inst, gapConfig)
+                }
             }.onSuccess { detected ->
                 gapHistory.reset(detected)
                 syncGapHistory(detected)
@@ -591,15 +773,72 @@ class MainActivity : ComponentActivity() {
         p.playSequence(
             ranges = gapRanges,
             onPositionMs = { positionMs = it },
-            onRangeChanged = { idx, s, e -> exportMessage = "معاينة ${idx + 1}/${gapRanges.size}: ${s / 1000}s → ${e / 1000}s" },
+            onRangeChanged = { idx, s, e -> exportMessage = "فراغ ${idx + 1}/${gapRanges.size}: ${s / 1000}s → ${e / 1000}s" },
             onFinished = { isPlaying = false }
         )
+    }
+
+    private fun previewAfterCuts() {
+        val p = player ?: return
+        val keptRanges = GapRemoverEngine.keptPreviewSegments(segments).map { it.startMs to it.endMs }
+        if (keptRanges.isEmpty()) return
+        isPlaying = true
+        exportMessage = "معاينة بعد القص…"
+        p.playSequence(
+            ranges = keptRanges,
+            onPositionMs = { positionMs = it },
+            onRangeChanged = { _, _, _ -> },
+            onFinished = { isPlaying = false; exportMessage = "انتهت معاينة بعد القص" }
+        )
+    }
+
+    private fun exportRawStemMp3(mp3Path: String?, suffix: String) {
+        val proj = activeProject ?: return
+        if (mp3Path.isNullOrBlank()) return
+        val src = File(mp3Path)
+        if (!src.exists()) return
+        isStudioBusy = true
+        exportMessage = "حفظ MP3 (320k)…"
+        lifecycleScope.launch {
+            runCatching {
+                val outName = "${safeStem(proj.title)}_${suffix}.mp3"
+                PublicExporter.saveToDownloads(this@MainActivity, src, outName, "audio/mpeg")
+            }.onSuccess { res -> lastExport = res; exportMessage = "تم الحفظ في ${res.displayPath}" }
+                .onFailure { err -> exportMessage = "فشل: ${err.localizedMessage}" }
+            isStudioBusy = false
+        }
+    }
+
+    private fun exportExtraStem(stemKey: String, asMp3: Boolean) {
+        val proj = activeProject ?: return
+        if (asMp3) {
+            exportRawStemMp3(proj.extraStemsMp3[stemKey], stemKey)
+            return
+        }
+        val wavPath = proj.extraStems[stemKey] ?: return
+        isStudioBusy = true
+        exportMessage = "تصدير $stemKey…"
+        lifecycleScope.launch {
+            runCatching {
+                val stem = safeStem(proj.title)
+                val tmpDir = File(cacheDir, "exports").apply { mkdirs() }
+                val segs = segments.ifEmpty { listOf(KeepSegment(0L, durationMs)) }
+                val tmpWav = File(tmpDir, "${stem}_$stemKey.wav")
+                withContext(Dispatchers.IO) {
+                    GapRemoverEngine.renderWavWithSegments(File(wavPath), tmpWav, segs, gapConfig.crossfadeMs, gapConfig.speedUpFactor)
+                    if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
+                }
+                PublicExporter.saveToDownloads(this@MainActivity, tmpWav, "${stem}_$stemKey.wav", "audio/wav").also { tmpWav.delete() }
+            }.onSuccess { res -> lastExport = res; exportMessage = "تم الحفظ في ${res.displayPath}" }
+                .onFailure { err -> exportMessage = "فشل: ${err.localizedMessage}" }
+            isStudioBusy = false
+        }
     }
 
     private fun exportAudio(format: String) {
         val proj = activeProject ?: return
         isStudioBusy = true
-        exportMessage = "جاري التصدير…"
+        exportMessage = if (masteringEnabled) "جاري التصدير مع الماستر…" else "جاري التصدير…"
         lifecycleScope.launch {
             runCatching {
                 val stem = safeStem(proj.title)
@@ -615,6 +854,7 @@ class MainActivity : ComponentActivity() {
                                 mixerState.effectiveVocalsGain(), mixerState.effectiveInstrumentalGain(),
                                 gapConfig.crossfadeMs, gapConfig.speedUpFactor
                             )
+                            if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
                         }
                         PublicExporter.saveToDownloads(this@MainActivity, tmpWav, "${stem}_mix.wav", "audio/wav").also { tmpWav.delete() }
                     }
@@ -628,6 +868,7 @@ class MainActivity : ComponentActivity() {
                                 mixerState.effectiveVocalsGain(), mixerState.effectiveInstrumentalGain(),
                                 gapConfig.crossfadeMs, gapConfig.speedUpFactor
                             )
+                            if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
                         }
                         AacM4aExporter.exportFromWav(tmpWav, rawM4a)
                         tmpWav.delete()
@@ -641,12 +882,18 @@ class MainActivity : ComponentActivity() {
                     }
                     "vocals_wav" -> {
                         val tmpWav = File(tmpDir, "${stem}_vocals.wav")
-                        withContext(Dispatchers.IO) { GapRemoverEngine.renderWavWithSegments(File(proj.vocalsWavPath), tmpWav, segs, gapConfig.crossfadeMs, gapConfig.speedUpFactor) }
+                        withContext(Dispatchers.IO) {
+                            GapRemoverEngine.renderWavWithSegments(File(proj.vocalsWavPath), tmpWav, segs, gapConfig.crossfadeMs, gapConfig.speedUpFactor)
+                            if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
+                        }
                         PublicExporter.saveToDownloads(this@MainActivity, tmpWav, "${stem}_vocals.wav", "audio/wav").also { tmpWav.delete() }
                     }
                     else -> {
                         val tmpWav = File(tmpDir, "${stem}_instrumental.wav")
-                        withContext(Dispatchers.IO) { GapRemoverEngine.renderWavWithSegments(File(proj.instrumentalWavPath), tmpWav, segs, gapConfig.crossfadeMs, gapConfig.speedUpFactor) }
+                        withContext(Dispatchers.IO) {
+                            GapRemoverEngine.renderWavWithSegments(File(proj.instrumentalWavPath), tmpWav, segs, gapConfig.crossfadeMs, gapConfig.speedUpFactor)
+                            if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
+                        }
                         PublicExporter.saveToDownloads(this@MainActivity, tmpWav, "${stem}_instrumental.wav", "audio/wav").also { tmpWav.delete() }
                     }
                 }
@@ -679,6 +926,7 @@ class MainActivity : ComponentActivity() {
                         mixerState.effectiveVocalsGain(), mixerState.effectiveInstrumentalGain(),
                         gapConfig.crossfadeMs
                     )
+                    if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
                 }
                 AacM4aExporter.exportFromWav(tmpWav, tmpM4a)
                 VideoAudioReplacer.replaceAudioStreamCopy(this@MainActivity, Uri.parse(proj.sourceUri), tmpM4a, muxedFullMp4)
@@ -717,36 +965,6 @@ class MainActivity : ComponentActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(Intent.createChooser(shareIntent, "مشاركة"))
-    }
-
-    private fun writeResampledWav(pcmFile: File, outWav: File, sourceSampleRate: Int, sourceChannels: Int, targetSampleRate: Int) {
-        val blockFrames = 16 * 1024
-        val buf = ByteArray(blockFrames * sourceChannels * 4)
-        WavWriter(outWav, targetSampleRate, channels = 2, WavWriter.Format.PCM_16).use { writer ->
-            RandomAccessFile(pcmFile, "r").use { raf ->
-                while (true) {
-                    val read = raf.read(buf)
-                    if (read <= 0) break
-                    val floats = FloatArray(read / 4)
-                    ByteBuffer.wrap(buf, 0, read).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(floats)
-                    val frames = floats.size / sourceChannels
-                    val stereo = if (sourceChannels == 2) floats else FloatArray(frames * 2).also { out ->
-                        for (f in 0 until frames) {
-                            if (sourceChannels == 1) {
-                                val s = floats[f]; out[f * 2] = s; out[f * 2 + 1] = s
-                            } else {
-                                out[f * 2] = floats[f * sourceChannels]
-                                out[f * 2 + 1] = floats[f * sourceChannels + 1]
-                            }
-                        }
-                    }
-                    val aligned = if (sourceSampleRate == targetSampleRate) stereo else Resampler.resampleInterleaved(stereo, 2, sourceSampleRate, targetSampleRate)
-                    val peak = AudioGainUtils.measurePeak(aligned)
-                    if (peak > 0.99f) AudioGainUtils.applyGainInPlace(aligned, AudioGainUtils.computeHeadroomGain(peak))
-                    writer.writeSamples(aligned)
-                }
-            }
-        }
     }
 
     private fun safeStem(name: String): String = name.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF._-]"), "_")
