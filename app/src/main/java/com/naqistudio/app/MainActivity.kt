@@ -21,8 +21,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.codescan.GmsBarcodeScannerOptions
-import com.google.mlkit.vision.codescan.GmsBarcodeScanning
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import com.naqistudio.app.core.audio.AacM4aExporter
 import com.naqistudio.app.core.audio.AudioDecodeHelper
 import com.naqistudio.app.core.audio.AudioGainUtils
