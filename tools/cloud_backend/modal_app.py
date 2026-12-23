@@ -81,8 +81,11 @@ class SeparatorService:
         if self.separator is None:
             self.separator = Separator(
                 model_file_dir=MODEL_CACHE_DIR,
-                output_format="WAV",
+                output_format="MP3",
+                output_bitrate="320k",
+                use_autocast=True,
                 normalization_threshold=0.94,
+                mdxc_params={"segment_size": 256, "override_model_segment_size": False, "batch_size": 2, "overlap": 2, "pitch_shift": 0},
             )
         if self.loaded_model != model_filename:
             self.separator.load_model(model_filename=model_filename)
@@ -121,9 +124,9 @@ class SeparatorService:
                     inst_path = p
 
             if vocals_path is None or inst_path is None:
-                wavs = sorted(out_dir.glob("*.wav"))
-                if len(wavs) >= 2:
-                    vocals_path, inst_path = wavs[0], wavs[1]
+                candidates = sorted(out_dir.glob("*.mp3")) or sorted(out_dir.glob("*.wav"))
+                if len(candidates) >= 2:
+                    vocals_path, inst_path = candidates[0], candidates[1]
                 else:
                     raise RuntimeError(f"Expected 2 stems, got: {outputs}")
 
@@ -155,8 +158,8 @@ class SeparatorService:
 
             zip_path = tmp / "stems.zip"
             with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
-                zf.write(vocals_path, arcname="vocals.wav")
-                zf.write(inst_path, arcname="instrumental.wav")
+                zf.write(vocals_path, arcname=f"vocals{vocals_path.suffix.lower()}")
+                zf.write(inst_path, arcname=f"instrumental{inst_path.suffix.lower()}")
 
             return zip_path.read_bytes()
 

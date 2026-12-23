@@ -9,6 +9,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
@@ -21,8 +22,10 @@ data class CloudSeparationResult(
 )
 
 /**
- * Zero-dependency async job client (`POST /jobs` -> poll `GET /jobs/{id}` -> download `/result`).
- * Prevents Cloudflare Error 524 (100s synchronous timeout) completely and shows live GPU status.
+ * Hardened async job client (`POST /jobs` -> poll `GET /jobs/{id}` -> download `/result`):
+ * - Uses exact `setFixedLengthStreamingMode` instead of chunked upload (avoids Cloudflare/ISP resets).
+ * - Uses `Connection: close` to prevent stale keep-alive sockets on Android.
+ * - Retries transient `Connection reset` / 502 / 503 errors during polling & downloads.
  */
 object CloudSeparatorClient {
 
@@ -31,23 +34,31 @@ object CloudSeparatorClient {
         require(base.startsWith("https://") || base.startsWith("http://")) {
             "الرابط لازم يبدأ بـ https:// أو http://"
         }
-        val conn = (URL("$base/health").openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 15_000
-            readTimeout = 20_000
-        }
-        try {
-            val code = conn.responseCode
-            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            if (code !in 200..299) {
-                error("السيرفر رجّع خطأ ($code): ${body.take(180)}")
+        var lastError: Throwable? = null
+        for (attempt in 1..3) {
+            val conn = (URL("$base/health").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                setRequestProperty("Connection", "close")
             }
-            val cuda = runCatching { JSONObject(body).optBoolean("cuda", false) }.getOrDefault(false)
-            if (cuda) "متصل • GPU جاهز ✅" else "متصل بنجاح ✅"
-        } finally {
-            conn.disconnect()
+            try {
+                val code = conn.responseCode
+                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                if (code !in 200..299) {
+                    error("السيرفر رجّع خطأ ($code): ${body.take(180)}")
+                }
+                val cuda = runCatching { JSONObject(body).optBoolean("cuda", false) }.getOrDefault(false)
+                return@withContext if (cuda) "متصل • GPU جاهز ✅" else "متصل بنجاح ✅"
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt < 3) delay(1200L * attempt)
+            } finally {
+                conn.disconnect()
+            }
         }
+        throw (lastError ?: IOException("تعذّر الاتصال بالسيرفر."))
     }
 
     suspend fun separateOnline(
@@ -65,14 +76,24 @@ object CloudSeparatorClient {
         require(token.isNotBlank()) { "أدخل API Token أولاً." }
         require(audioFile.exists() && audioFile.length() > 0L) { "الملف الصوتي غير موجود." }
 
-        // 1) Upload file -> receive job_id immediately (avoids Cloudflare 524!).
-        val jobId = submitJob(base, token, config, audioFile, uploadFilename, onStatus)
+        val jobId = submitJobWithRetry(base, token, config, audioFile, uploadFilename, onStatus)
 
-        // 2) Poll job status every 2 seconds until done/failed.
         val maxWaitMs = 15 * 60 * 1000L
+        var consecutiveNetErrors = 0
         while (System.currentTimeMillis() - startMs < maxWaitMs) {
             delay(2000L)
-            val statusJson = pollJob(base, token, jobId)
+            val statusJson = try {
+                val res = pollJob(base, token, jobId)
+                consecutiveNetErrors = 0
+                res
+            } catch (e: IOException) {
+                consecutiveNetErrors++
+                if (consecutiveNetErrors >= 6) throw e
+                onStatus("إعادة الاتصال (${consecutiveNetErrors}/6)…")
+                delay(1500L * consecutiveNetErrors)
+                continue
+            }
+
             val status = statusJson.optString("status")
             val elapsedS = statusJson.optDouble("elapsed_s", 0.0).toInt()
             val sizeMb = if (statusJson.isNull("size_mb")) null else statusJson.optDouble("size_mb")
@@ -86,7 +107,7 @@ object CloudSeparatorClient {
                 "done" -> {
                     val label = sizeMb?.let { "جاري تنزيل المسارات (${"%.1f".format(it)} MB)…" } ?: "جاري تنزيل المسارات…"
                     onStatus(label)
-                    val (vOut, iOut) = downloadAndExtract(base, token, jobId, outVocalsWav, outInstrumentalWav, onStatus)
+                    val (vOut, iOut) = downloadWithRetry(base, token, jobId, outVocalsWav, outInstrumentalWav, onStatus)
                     return@withContext CloudSeparationResult(
                         vocalsWav = vOut,
                         instrumentalWav = iOut,
@@ -100,7 +121,30 @@ object CloudSeparatorClient {
         error("انتهى وقت الانتظار على السيرفر.")
     }
 
-    private fun submitJob(
+    private suspend fun submitJobWithRetry(
+        base: String,
+        token: String,
+        config: CloudConfig,
+        audioFile: File,
+        uploadFilename: String,
+        onStatus: (String) -> Unit
+    ): String {
+        var lastError: Throwable? = null
+        for (attempt in 1..3) {
+            try {
+                return submitJobFixedLength(base, token, config, audioFile, uploadFilename, onStatus)
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt < 3) {
+                    onStatus("تقطّع الاتصال أثناء الرفع — إعادة المحاولة ($attempt/3)…")
+                    delay(1800L * attempt)
+                }
+            }
+        }
+        throw (lastError ?: IOException("فشل رفع الملف."))
+    }
+
+    private fun submitJobFixedLength(
         base: String,
         token: String,
         config: CloudConfig,
@@ -110,34 +154,39 @@ object CloudSeparatorClient {
     ): String {
         val boundary = "----NaqiBoundary${UUID.randomUUID().toString().replace("-", "")}"
         val crlf = "\r\n"
-        onStatus("جاري رفع الملف…")
+        val safeName = uploadFilename.replace("\"", "_")
 
+        val headerBytes = buildString {
+            append("--$boundary$crlf")
+            append("Content-Disposition: form-data; name=\"model_id\"$crlf$crlf")
+            append("${config.selectedModelId}$crlf")
+            append("--$boundary$crlf")
+            append("Content-Disposition: form-data; name=\"dereverb\"$crlf$crlf")
+            append("${config.applyDereverb}$crlf")
+            append("--$boundary$crlf")
+            append("Content-Disposition: form-data; name=\"file\"; filename=\"$safeName\"$crlf")
+            append("Content-Type: application/octet-stream$crlf$crlf")
+        }.toByteArray(Charsets.UTF_8)
+
+        val footerBytes = "$crlf--$boundary--$crlf".toByteArray(Charsets.UTF_8)
+        val totalContentLength = headerBytes.size.toLong() + audioFile.length() + footerBytes.size.toLong()
+
+        onStatus("جاري رفع الملف…")
         val conn = (URL("$base/jobs").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
             doInput = true
             connectTimeout = 30_000
-            readTimeout = 90_000
-            setChunkedStreamingMode(64 * 1024)
+            readTimeout = 120_000
+            setFixedLengthStreamingMode(totalContentLength)
+            setRequestProperty("Connection", "close")
             setRequestProperty("Authorization", "Bearer $token")
             setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
         }
 
         try {
             DataOutputStream(BufferedOutputStream(conn.outputStream, 64 * 1024)).use { out ->
-                out.writeBytes("--$boundary$crlf")
-                out.writeBytes("Content-Disposition: form-data; name=\"model_id\"$crlf$crlf")
-                out.writeBytes("${config.selectedModelId}$crlf")
-
-                out.writeBytes("--$boundary$crlf")
-                out.writeBytes("Content-Disposition: form-data; name=\"dereverb\"$crlf$crlf")
-                out.writeBytes("${config.applyDereverb}$crlf")
-
-                val safeName = uploadFilename.replace("\"", "_")
-                out.writeBytes("--$boundary$crlf")
-                out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"$safeName\"$crlf")
-                out.writeBytes("Content-Type: application/octet-stream$crlf$crlf")
-
+                out.write(headerBytes)
                 val totalBytes = audioFile.length().coerceAtLeast(1L)
                 var sentBytes = 0L
                 var lastPct = -1
@@ -155,7 +204,7 @@ object CloudSeparatorClient {
                         }
                     }
                 }
-                out.writeBytes("$crlf--$boundary--$crlf")
+                out.write(footerBytes)
                 out.flush()
             }
 
@@ -165,7 +214,7 @@ object CloudSeparatorClient {
             if (code !in 200..299) {
                 when (code) {
                     401 -> error("الـ API Token غير صحيح (401).")
-                    404 -> error("السيرفر قديم — حدّث كود kaggle_server.py أولاً (404).")
+                    404 -> error("حدّث كود kaggle_server.py أولاً (404).")
                     413 -> error("الملف أكبر من 120 MB.")
                     else -> error("فشل بدء المهمة ($code): ${body.take(200)}")
                 }
@@ -181,10 +230,14 @@ object CloudSeparatorClient {
             requestMethod = "GET"
             connectTimeout = 15_000
             readTimeout = 20_000
+            setRequestProperty("Connection", "close")
             setRequestProperty("Authorization", "Bearer $token")
         }
         try {
             val code = conn.responseCode
+            if (code == 502 || code == 503 || code == 504) {
+                throw IOException("Transient gateway error $code")
+            }
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             if (code !in 200..299) {
@@ -194,6 +247,29 @@ object CloudSeparatorClient {
         } finally {
             conn.disconnect()
         }
+    }
+
+    private suspend fun downloadWithRetry(
+        base: String,
+        token: String,
+        jobId: String,
+        outVocalsWav: File,
+        outInstrumentalWav: File,
+        onStatus: (String) -> Unit
+    ): Pair<File, File> {
+        var lastError: Throwable? = null
+        for (attempt in 1..3) {
+            try {
+                return downloadAndExtract(base, token, jobId, outVocalsWav, outInstrumentalWav, onStatus)
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt < 3) {
+                    onStatus("تقطّع التنزيل — إعادة المحاولة ($attempt/3)…")
+                    delay(1800L * attempt)
+                }
+            }
+        }
+        throw (lastError ?: IOException("فشل تنزيل النتيجة."))
     }
 
     private fun downloadAndExtract(
@@ -208,10 +284,14 @@ object CloudSeparatorClient {
             requestMethod = "GET"
             connectTimeout = 30_000
             readTimeout = 180_000
+            setRequestProperty("Connection", "close")
             setRequestProperty("Authorization", "Bearer $token")
         }
         try {
             val code = conn.responseCode
+            if (code == 502 || code == 503 || code == 504) {
+                throw IOException("Transient download error $code")
+            }
             if (code !in 200..299) {
                 val errBody = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                 error("فشل تنزيل النتيجة ($code): ${errBody.take(180)}")
