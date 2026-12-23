@@ -324,25 +324,72 @@ class MainActivity : ComponentActivity() {
         val isTrimmed = endMs != null || startMs > 0L
         val jobId = "${media.displayName.hashCode()}_${cfg.selectedModelId}_${if (isTrimmed) "${startMs}_${endMs ?: "end"}" else "full"}"
         val workDir = File(filesDir, "jobs/$jobId").apply { mkdirs() }
-        val pcmFile = File(workDir, "input.f32")
-        val uploadWav = File(workDir, "original.wav")
         val vocWav = File(workDir, "vocals.wav")
         val instWav = File(workDir, "instrumental.wav")
+        val origWav = File(workDir, "original.wav")
 
-        val decoded = MediaDecoder.decodeToFloatPcmFile(this, Uri.parse(media.uriString), pcmFile, startMs, endMs)
-        withContext(Dispatchers.IO) {
-            writeResampledWav(pcmFile, uploadWav, decoded.sampleRateHz, decoded.channels, 44100)
-            pcmFile.delete()
+        // Fast path: for untrimmed audio files, upload the original compressed MP3/M4A directly!
+        // Skips heavy full-track decoding + shrinks upload size ~10x (e.g. 4 MB instead of 40 MB).
+        val uploadFile: File
+        val uploadFilename: String
+        if (!media.hasVideoTrack && !isTrimmed) {
+            onStatus("نسخ الملف للرفع السريع…")
+            val ext = media.displayName.substringAfterLast('.', "").lowercase()
+                .takeIf { it.isNotEmpty() && it.length <= 5 } ?: "mp3"
+            val copied = File(workDir, "source.$ext")
+            withContext(Dispatchers.IO) {
+                contentResolver.openInputStream(Uri.parse(media.uriString))?.use { src ->
+                    copied.outputStream().use { dst -> src.copyTo(dst, 64 * 1024) }
+                } ?: error("تعذّر قراءة الملف.")
+            }
+            uploadFile = copied
+            uploadFilename = "${safeStem(media.displayName)}.$ext"
+        } else {
+            val pcmFile = File(workDir, "input.f32")
+            val decoded = MediaDecoder.decodeToFloatPcmFile(
+                context = this,
+                uri = Uri.parse(media.uriString),
+                outputPcmFile = pcmFile,
+                trimStartMs = startMs,
+                trimEndMs = endMs
+            ) { p ->
+                onStatus("تجهيز الصوت: ${(p * 100).toInt()}%")
+            }
+            onStatus("تحويل الملف للرفع…")
+            withContext(Dispatchers.IO) {
+                writeResampledWav(pcmFile, origWav, decoded.sampleRateHz, decoded.channels, 44100)
+                pcmFile.delete()
+            }
+            uploadFile = origWav
+            uploadFilename = "${safeStem(media.displayName)}.wav"
         }
 
         val res = CloudSeparatorClient.separateOnline(
             config = cfg,
-            audioFile = uploadWav,
-            uploadFilename = "${safeStem(media.displayName)}.wav",
+            audioFile = uploadFile,
+            uploadFilename = uploadFilename,
             outVocalsWav = vocWav,
             outInstrumentalWav = instWav,
             onStatus = onStatus
         )
+
+        // Decode compressed MP3/M4A stems returned by server into local PCM_16 WAVs (fast, ~1s).
+        ensureWavStem(res.vocalsWav, vocWav, workDir, "voc_tmp.f32", onStatus)
+        ensureWavStem(res.instrumentalWav, instWav, workDir, "inst_tmp.f32", onStatus)
+
+        // Ensure original.wav exists for A/B comparison on the fast compressed-upload path.
+        if (!origWav.exists()) {
+            onStatus("تجهيز مقارنة الأصلي (A/B)…")
+            runCatching {
+                val pcmFile = File(workDir, "input.f32")
+                val decoded = MediaDecoder.decodeToFloatPcmFile(this, Uri.parse(media.uriString), pcmFile)
+                withContext(Dispatchers.IO) {
+                    val vocSr = AudioGainUtils.readWavHeader(vocWav).sampleRateHz
+                    writeResampledWav(pcmFile, origWav, decoded.sampleRateHz, decoded.channels, vocSr)
+                    pcmFile.delete()
+                }
+            }
+        }
 
         val project = StudioProject(
             id = jobId,
@@ -350,12 +397,36 @@ class MainActivity : ComponentActivity() {
             sourceUri = media.uriString,
             hasVideoTrack = media.hasVideoTrack && !isTrimmed,
             modelId = cfg.selectedModelId,
-            vocalsWavPath = res.vocalsWav.absolutePath,
-            instrumentalWavPath = res.instrumentalWav.absolutePath,
-            originalWavPath = uploadWav.absolutePath
+            vocalsWavPath = vocWav.absolutePath,
+            instrumentalWavPath = instWav.absolutePath,
+            originalWavPath = origWav.takeIf { it.exists() }?.absolutePath
         )
         withContext(Dispatchers.IO) { projectStore.save(project) }
         return project to res.elapsedMs
+    }
+
+    private suspend fun ensureWavStem(
+        downloaded: File,
+        targetWav: File,
+        workDir: File,
+        tempPcmName: String,
+        onStatus: (String) -> Unit
+    ) {
+        if (downloaded.extension.equals("wav", ignoreCase = true)) {
+            if (downloaded.absolutePath != targetWav.absolutePath) {
+                downloaded.copyTo(targetWav, overwrite = true)
+                downloaded.delete()
+            }
+            return
+        }
+        onStatus("فك ضغط ${downloaded.name}…")
+        val tmpPcm = File(workDir, tempPcmName)
+        val decoded = MediaDecoder.decodeToFloatPcmFile(this, Uri.fromFile(downloaded), tmpPcm)
+        withContext(Dispatchers.IO) {
+            writeResampledWav(tmpPcm, targetWav, decoded.sampleRateHz, decoded.channels, decoded.sampleRateHz)
+            tmpPcm.delete()
+            downloaded.delete()
+        }
     }
 
     /** Standalone Auto-Jumpcut — removes silences directly on device without contacting the server. */
@@ -376,7 +447,13 @@ class MainActivity : ComponentActivity() {
                     this@MainActivity, Uri.parse(media.uriString), pcmFile,
                     if (isTrimmed) trimStartMs else 0L,
                     if (isTrimmed) trimEndMs else null
-                )
+                ) { p ->
+                    separationState = SeparationUiState(
+                        isRunning = true,
+                        progress = p * 0.7f,
+                        statusText = "تجهيز الصوت: ${(p * 100).toInt()}%"
+                    )
+                }
                 withContext(Dispatchers.IO) {
                     writeResampledWav(pcmFile, origWav, decoded.sampleRateHz, decoded.channels, 44100)
                     pcmFile.delete()
