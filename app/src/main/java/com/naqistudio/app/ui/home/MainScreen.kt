@@ -176,6 +176,7 @@ fun MainScreen(
     onScanServerQr: () -> Unit,
     onShareLastExport: () -> Unit
 ) {
+    val s = LocalAppStrings.current
     var showImportSheet by rememberSaveable { mutableStateOf(false) }
     var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }

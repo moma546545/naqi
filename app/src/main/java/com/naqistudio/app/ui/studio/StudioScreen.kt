@@ -2300,7 +2300,7 @@ private fun LiveLyricsStage(
                     )
 
                     // Follow-along chip appears only while user browses manually
-                    AnimatedVisibility(
+                    androidx.compose.animation.AnimatedVisibility(
                         visible = !followPlayback && activeCueIndex in cues.indices,
                         modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp),
                         enter = fadeIn(tween(180)),

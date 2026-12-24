@@ -101,8 +101,8 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     var cloudConfig by mutableStateOf(cloudConfigStore.load())
         private set
     var appSettings by mutableStateOf(appSettingsStore.load())
-    private val isEn: Boolean get() = appSettings.isEnglish
         private set
+    private val isEn: Boolean get() = appSettings.isEnglish
     var cloudTestMessage by mutableStateOf<String?>(null)
         private set
     var isTestingHealth by mutableStateOf(false)
