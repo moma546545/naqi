@@ -200,6 +200,7 @@ object CloudSeparatorClient {
             appendField("dereverb", config.applyDereverb.toString())
             appendField("preset", config.selectedPresetId)
             appendField("quality", config.selectedQualityId)
+            appendField("output_format", config.selectedOutputFormatId)
             append("--$boundary$crlf")
             append("Content-Disposition: form-data; name=\"file\"; filename=\"$safeName\"$crlf")
             append("Content-Type: application/octet-stream$crlf$crlf")

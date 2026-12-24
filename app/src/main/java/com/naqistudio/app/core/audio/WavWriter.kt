@@ -21,6 +21,7 @@ class WavWriter(
 
     enum class Format(val audioFormatTag: Short, val bitsPerSample: Short) {
         PCM_16(1, 16),
+        PCM_24(1, 24),
         FLOAT_32(3, 32)
     }
 
@@ -51,6 +52,15 @@ class WavWriter(
                     val clamped = interleavedSamples[i].coerceIn(-1.0f, 1.0f)
                     val pcm = (clamped * 32767.0f).toInt().toShort()
                     byteBuf.putShort(pcm)
+                }
+            }
+            Format.PCM_24 -> {
+                for (i in 0 until count) {
+                    val clamped = interleavedSamples[i].coerceIn(-1.0f, 1.0f)
+                    val pcm = (clamped * 8388607.0f).toInt().coerceIn(-8388608, 8388607)
+                    byteBuf.put((pcm and 0xFF).toByte())
+                    byteBuf.put(((pcm ushr 8) and 0xFF).toByte())
+                    byteBuf.put(((pcm ushr 16) and 0xFF).toByte())
                 }
             }
             Format.FLOAT_32 -> {

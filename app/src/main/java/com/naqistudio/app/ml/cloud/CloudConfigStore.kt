@@ -33,6 +33,18 @@ enum class CloudQuality(val id: String, val label: String) {
     }
 }
 
+enum class CloudOutputFormat(val id: String, val label: String, val hint: String) {
+    MP3("mp3", "MP3", "خفيف ومتوافق"),
+    FLAC("flac", "FLAC", "بدون أي فقدان"),
+    M4A("m4a", "M4A", "AAC نقي"),
+    OGG("ogg", "OPUS", "أصغر حجم"),
+    WAV("wav", "WAV", "خام 24-bit");
+
+    companion object {
+        fun fromId(id: String): CloudOutputFormat = entries.firstOrNull { it.id == id } ?: MP3
+    }
+}
+
 @Serializable
 private data class QrPairingPayload(
     val url: String = "",
@@ -45,7 +57,8 @@ data class CloudConfig(
     val selectedModelId: String = DEFAULT_CLOUD_MODEL,
     val applyDereverb: Boolean = false,
     val selectedPresetId: String = CloudPreset.STANDARD.id,
-    val selectedQualityId: String = CloudQuality.BALANCED.id
+    val selectedQualityId: String = CloudQuality.BALANCED.id,
+    val selectedOutputFormatId: String = CloudOutputFormat.MP3.id
 ) {
     val isConfigured: Boolean
         get() = normalizeServerUrl(serverUrl).startsWith("https://") ||
@@ -53,6 +66,7 @@ data class CloudConfig(
 
     val preset: CloudPreset get() = CloudPreset.fromId(selectedPresetId)
     val quality: CloudQuality get() = CloudQuality.fromId(selectedQualityId)
+    val outputFormat: CloudOutputFormat get() = CloudOutputFormat.fromId(selectedOutputFormatId)
 
     companion object {
         const val DEFAULT_CLOUD_MODEL = "mdx23c_instvoc_hq"
@@ -94,7 +108,8 @@ class CloudConfigStore(context: Context) {
             ?: CloudConfig.DEFAULT_CLOUD_MODEL,
         applyDereverb = prefs.getBoolean(KEY_DEREVERB, false),
         selectedPresetId = prefs.getString(KEY_PRESET, CloudPreset.STANDARD.id) ?: CloudPreset.STANDARD.id,
-        selectedQualityId = prefs.getString(KEY_QUALITY, CloudQuality.BALANCED.id) ?: CloudQuality.BALANCED.id
+        selectedQualityId = prefs.getString(KEY_QUALITY, CloudQuality.BALANCED.id) ?: CloudQuality.BALANCED.id,
+        selectedOutputFormatId = prefs.getString(KEY_OUTPUT_FMT, CloudOutputFormat.MP3.id) ?: CloudOutputFormat.MP3.id
     )
 
     fun save(config: CloudConfig) {
@@ -105,6 +120,7 @@ class CloudConfigStore(context: Context) {
             .putBoolean(KEY_DEREVERB, config.applyDereverb)
             .putString(KEY_PRESET, config.selectedPresetId)
             .putString(KEY_QUALITY, config.selectedQualityId)
+            .putString(KEY_OUTPUT_FMT, config.selectedOutputFormatId)
             .apply()
     }
 
@@ -115,5 +131,6 @@ class CloudConfigStore(context: Context) {
         private const val KEY_DEREVERB = "apply_dereverb"
         private const val KEY_PRESET = "preset_id"
         private const val KEY_QUALITY = "quality_id"
+        private const val KEY_OUTPUT_FMT = "output_format_id"
     }
 }

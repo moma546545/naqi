@@ -1,5 +1,11 @@
 package com.naqistudio.app.ui.home
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -21,22 +27,27 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AudioFile
-import androidx.compose.material.icons.outlined.AutoFixHigh
-import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CleaningServices
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCut
-import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Equalizer
 import androidx.compose.material.icons.outlined.LibraryMusic
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.QueueMusic
-import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -45,7 +56,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -71,44 +81,56 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.naqistudio.app.BuildConfig
 import com.naqistudio.app.core.audio.AudioGainUtils
 import com.naqistudio.app.data.StudioProject
 import com.naqistudio.app.ml.cloud.CloudConfig
+import com.naqistudio.app.ml.cloud.CloudOutputFormat
 import com.naqistudio.app.ml.cloud.CloudPreset
 import com.naqistudio.app.ml.cloud.CloudQuality
 import com.naqistudio.app.ui.NaqiViewModel
 import com.naqistudio.app.ui.studio.StudioScreen
-import com.naqistudio.app.ui.theme.ConsoleBay
-import com.naqistudio.app.ui.theme.ConsoleElevated
-import com.naqistudio.app.ui.theme.ConsoleWell
-import com.naqistudio.app.ui.theme.DeskObsidian
-import com.naqistudio.app.ui.theme.HairlineRule
-import com.naqistudio.app.ui.theme.InkBone
-import com.naqistudio.app.ui.theme.InkPewter
+import com.naqistudio.app.ui.theme.GapCrimson
+import com.naqistudio.app.ui.theme.GlassSheet
+import com.naqistudio.app.ui.theme.GlassSoft
+import com.naqistudio.app.ui.theme.GlassStroke
+import com.naqistudio.app.ui.theme.GlowMint
+import com.naqistudio.app.ui.theme.GlowOcean
+import com.naqistudio.app.ui.theme.GlowTeal
+import com.naqistudio.app.ui.theme.InkMuted
+import com.naqistudio.app.ui.theme.InkPrimary
+import com.naqistudio.app.ui.theme.InkSubtle
 import com.naqistudio.app.ui.theme.LedIndicator
-import com.naqistudio.app.ui.theme.MiniTrackWaveform
 import com.naqistudio.app.ui.theme.MonoReadoutBrightStyle
 import com.naqistudio.app.ui.theme.MonoReadoutStyle
-import com.naqistudio.app.ui.theme.NaqiBrandMark
 import com.naqistudio.app.ui.theme.PatchWaveformGlyph
-import com.naqistudio.app.ui.theme.SignalVermilion
-import com.naqistudio.app.ui.theme.SignalVermilionDim
-import com.naqistudio.app.ui.theme.StemBrass
-import com.naqistudio.app.ui.theme.StemSage
+import com.naqistudio.app.ui.theme.StageBlack
+import com.naqistudio.app.ui.theme.StemBass
+import com.naqistudio.app.ui.theme.StemDrums
+import com.naqistudio.app.ui.theme.StemMusic
+import com.naqistudio.app.ui.theme.StemVocals
 
 enum class BatchStatus { PENDING, RUNNING, DONE, FAILED }
 
@@ -137,10 +159,17 @@ fun MainScreen(
     onScanServerQr: () -> Unit,
     onShareLastExport: () -> Unit
 ) {
-    var showSettings by remember { mutableStateOf(false) }
+    var showImportSheet by rememberSaveable { mutableStateOf(false) }
+    var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
-    val haptics = LocalHapticFeedback.current
     val serverReady = vm.cloudConfig.isConfigured && vm.cloudConfig.apiToken.isNotBlank()
+
+    // Automatically surface the sleek Import sheet whenever a file is picked externally (Share Intent)
+    LaunchedEffect(vm.importedMedia?.uriString, vm.batchItems.size) {
+        if ((vm.importedMedia != null || vm.batchItems.isNotEmpty()) && !vm.separationState.isRunning && vm.selectedTab != 2) {
+            showImportSheet = true
+        }
+    }
 
     LaunchedEffect(vm.snackbarMessage) {
         val msg = vm.snackbarMessage ?: return@LaunchedEffect
@@ -149,181 +178,105 @@ fun MainScreen(
     }
 
     Scaffold(
-        containerColor = DeskObsidian,
+        containerColor = StageBlack,
         snackbarHost = {
             SnackbarHost(hostState = snackbarHostState) { data ->
                 Snackbar(
                     snackbarData = data,
-                    containerColor = ConsoleElevated,
-                    contentColor = InkBone,
-                    shape = RoundedCornerShape(6.dp)
+                    containerColor = GlassSheet,
+                    contentColor = InkPrimary,
+                    shape = RoundedCornerShape(16.dp)
                 )
             }
-        },
-        topBar = {
-            Column(modifier = Modifier.background(DeskObsidian).statusBarsPadding()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(54.dp)
-                        .padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    NaqiBrandMark(modifier = Modifier.size(22.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Text("نقي", style = MaterialTheme.typography.headlineSmall)
-                    Spacer(Modifier.width(6.dp))
-                    Text("STUDIO", style = MonoReadoutStyle.copy(color = InkPewter))
-                    Spacer(Modifier.weight(1f))
-
-                    // Hardware LED server status pill
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(ConsoleBay)
-                            .border(1.dp, if (serverReady) HairlineRule else StemBrass.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-                            .clickable {
-                                vm.refreshProjectsAndStorage()
-                                showSettings = true
-                            }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        LedIndicator(
-                            active = serverReady,
-                            activeColor = StemSage,
-                            inactiveColor = StemBrass
-                        )
-                        Text(
-                            if (serverReady) "متصل" else "ربط السيرفر",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (serverReady) InkBone else StemBrass
-                        )
-                    }
-                    IconButton(onClick = { vm.refreshProjectsAndStorage(); showSettings = true }) {
-                        Icon(Icons.Outlined.Settings, "الإعدادات", tint = InkBone, modifier = Modifier.size(20.dp))
-                    }
-                }
-                HorizontalDivider(color = HairlineRule, thickness = 1.dp)
+        }
+    ) { _ ->
+        when {
+            // Animated full-screen GPU Separation Progress experience
+            vm.separationState.isRunning -> {
+                SeparatingProgressScreen(
+                    state = vm.separationState,
+                    title = vm.importedMedia?.displayName ?: vm.batchItems.firstOrNull()?.displayName ?: "ملف صوتي",
+                    onCancel = { if (vm.batchItems.isNotEmpty()) vm.cancelBatch() else vm.cancelActiveCloudJob() }
+                )
             }
-        },
-        bottomBar = {
-            Column(modifier = Modifier.background(DeskObsidian).navigationBarsPadding()) {
-                HorizontalDivider(color = HairlineRule, thickness = 1.dp)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(58.dp)
-                ) {
-                    val tabs = listOf(
-                        Triple(0, "جديد", Icons.Outlined.AutoFixHigh),
-                        Triple(1, "المكتبة", Icons.Outlined.LibraryMusic),
-                        Triple(2, "الاستوديو", Icons.Outlined.GraphicEq)
-                    )
-                    tabs.forEach { (idx, label, icon) ->
-                        val sel = vm.selectedTab == idx
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .clickable {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    if (idx == 1) vm.refreshProjectsAndStorage()
-                                    vm.selectTab(idx)
-                                },
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(2.dp)
-                                    .background(if (sel) SignalVermilion else Color.Transparent)
-                            )
-                            Spacer(Modifier.weight(1f))
-                            Icon(icon, label, modifier = Modifier.size(19.dp), tint = if (sel) InkBone else InkPewter)
-                            Spacer(Modifier.height(2.dp))
-                            Text(label, style = MaterialTheme.typography.labelMedium, color = if (sel) InkBone else InkPewter)
-                            Spacer(Modifier.weight(1f))
-                        }
+            // Full-screen Moises-style Mixer when Studio tab is active
+            vm.selectedTab == 2 -> {
+                StudioScreen(
+                    project = vm.activeProject,
+                    vocalsPeaks = vm.vocalsPeaks,
+                    instrumentalPeaks = vm.instrumentalPeaks,
+                    durationMs = vm.durationMs,
+                    positionMs = vm.positionMs,
+                    isPlaying = vm.isPlaying,
+                    skipGapsLive = vm.skipGapsLive,
+                    mixerState = vm.mixerState,
+                    segments = vm.segments,
+                    gapConfig = vm.gapConfig,
+                    masteringEnabled = vm.masteringEnabled,
+                    canUndo = vm.canUndo,
+                    canRedo = vm.canRedo,
+                    exportMessage = vm.exportMessage,
+                    canShareLastExport = vm.lastExport != null,
+                    isBusy = vm.isStudioBusy,
+                    onBack = { vm.refreshProjectsAndStorage(); vm.selectTab(1) },
+                    onGoToNew = { showImportSheet = true },
+                    onTogglePlay = vm::togglePlayback,
+                    onToggleSkipGapsLive = vm::toggleSkipGapsLive,
+                    onSeekMs = vm::seekToMs,
+                    onMixerChange = vm::updateMixer,
+                    onGapConfigChange = vm::updateGapConfig,
+                    onMasteringToggle = vm::toggleMastering,
+                    onAnalyzeGaps = vm::analyzeGaps,
+                    onTapSegmentIndex = vm::toggleSegment,
+                    onUndo = vm::undoGapEdit,
+                    onRedo = vm::redoGapEdit,
+                    onPreviewSelectedGaps = vm::previewSelectedGaps,
+                    onPreviewAfterCuts = vm::previewAfterCuts,
+                    onExportAudio = vm::exportAudio,
+                    onExportVocalsRaw = { vm.exportRawStemMp3(vm.activeProject?.mp3VocalsPath, "vocals") },
+                    onExportInstrumentalRaw = { vm.exportRawStemMp3(vm.activeProject?.mp3InstPath, "instrumental") },
+                    onExportExtraStem = vm::exportExtraStem,
+                    onExportVideo = vm::exportVideo,
+                    onShareLastExport = onShareLastExport
+                )
+            }
+            // Default Home = Clean Moises Song Library + Floating Glass Dock + White '+' Button
+            else -> {
+                LibraryHomeScreen(
+                    vm = vm,
+                    serverReady = serverReady,
+                    onOpenProject = vm::openProjectInStudio,
+                    onOpenImport = { showImportSheet = true },
+                    onOpenSettings = { vm.refreshProjectsAndStorage(); showSettingsSheet = true },
+                    onOpenMixer = {
+                        if (vm.activeProject != null) vm.selectTab(2)
+                        else vm.savedProjects.firstOrNull()?.let { vm.openProjectInStudio(it) }
                     }
-                }
+                )
             }
         }
-    ) { padding ->
-        when (vm.selectedTab) {
-            0 -> NewDeskTab(
-                padding = padding,
+    }
+
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    if (showImportSheet && !vm.separationState.isRunning) {
+        ModalBottomSheet(onDismissRequest = { showImportSheet = false }, sheetState = sheetState, containerColor = GlassSheet) {
+            ImportBottomSheet(
                 vm = vm,
                 serverReady = serverReady,
                 onPickAudio = onPickAudio,
                 onPickVideo = onPickVideo,
                 onPickBatch = onPickBatch,
-                onOpenSettings = { vm.refreshProjectsAndStorage(); showSettings = true },
-                onStartSeparation = onStartSeparation,
-                onStartBatch = onStartBatch
-            )
-            1 -> LibraryTracklistTab(
-                padding = padding,
-                projects = vm.savedProjects,
-                projectSizes = vm.projectSizes,
-                projectThumbs = vm.projectThumbs,
-                onOpenProject = vm::openProjectInStudio,
-                onRenameProject = vm::renameProject,
-                onDeleteProject = vm::deleteProject,
-                onGoToNew = { vm.selectTab(0) }
-            )
-            else -> StudioScreen(
-                padding = padding,
-                project = vm.activeProject,
-                vocalsPeaks = vm.vocalsPeaks,
-                instrumentalPeaks = vm.instrumentalPeaks,
-                durationMs = vm.durationMs,
-                positionMs = vm.positionMs,
-                isPlaying = vm.isPlaying,
-                mixerState = vm.mixerState,
-                segments = vm.segments,
-                gapConfig = vm.gapConfig,
-                masteringEnabled = vm.masteringEnabled,
-                canUndo = vm.canUndo,
-                canRedo = vm.canRedo,
-                exportMessage = vm.exportMessage,
-                canShareLastExport = vm.lastExport != null,
-                isBusy = vm.isStudioBusy,
-                onGoToNew = { vm.selectTab(0) },
-                onTogglePlay = vm::togglePlayback,
-                onSeekMs = vm::seekToMs,
-                onMixerChange = vm::updateMixer,
-                onGapConfigChange = vm::updateGapConfig,
-                onMasteringToggle = vm::toggleMastering,
-                onAnalyzeGaps = vm::analyzeGaps,
-                onTapSegmentIndex = vm::toggleSegment,
-                onResizeSegmentEdge = vm::resizeSegmentEdge,
-                onUndo = vm::undoGapEdit,
-                onRedo = vm::redoGapEdit,
-                onPreviewSelectedGaps = vm::previewSelectedGaps,
-                onPreviewAfterCuts = vm::previewAfterCuts,
-                onExportWav = { vm.exportAudio("mix_wav") },
-                onExportM4a = { vm.exportAudio("mix_m4a") },
-                onExportVocalsOnly = { vm.exportAudio("vocals_wav") },
-                onExportInstrumentalOnly = { vm.exportAudio("inst_wav") },
-                onExportVocalsMp3 = { vm.exportRawStemMp3(vm.activeProject?.mp3VocalsPath, "vocals") },
-                onExportInstrumentalMp3 = { vm.exportRawStemMp3(vm.activeProject?.mp3InstPath, "instrumental") },
-                onExportExtraStem = vm::exportExtraStem,
-                onExportVideo = vm::exportVideo,
-                onShareLastExport = onShareLastExport
+                onOpenSettings = { showImportSheet = false; showSettingsSheet = true },
+                onStartSeparation = { showImportSheet = false; onStartSeparation() },
+                onStartBatch = { showImportSheet = false; onStartBatch() },
+                onStartJumpcut = { showImportSheet = false; vm.startJumpcutOnly() }
             )
         }
     }
 
-    if (showSettings) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showSettings = false },
-            sheetState = sheetState,
-            containerColor = ConsoleBay
-        ) {
-            SettingsDeskSheet(
+    if (showSettingsSheet) {
+        ModalBottomSheet(onDismissRequest = { showSettingsSheet = false }, sheetState = sheetState, containerColor = GlassSheet) {
+            ServerQrSheet(
                 config = vm.cloudConfig,
                 testMessage = vm.cloudTestMessage,
                 isTesting = vm.isTestingHealth,
@@ -333,540 +286,318 @@ fun MainScreen(
                 onTest = vm::testCloudHealth,
                 onScanQr = onScanServerQr,
                 onClearCache = vm::clearAppCache,
-                onDone = { showSettings = false }
+                onDone = { showSettingsSheet = false }
             )
         }
     }
 }
 
 @Composable
-private fun NewDeskTab(
-    padding: PaddingValues,
+private fun LibraryHomeScreen(
     vm: NaqiViewModel,
     serverReady: Boolean,
-    onPickAudio: () -> Unit,
-    onPickVideo: () -> Unit,
-    onPickBatch: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onStartSeparation: () -> Unit,
-    onStartBatch: () -> Unit
-) {
-    val activePreset = vm.cloudConfig.preset
-    val media = vm.importedMedia
-    val haptics = LocalHapticFeedback.current
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(padding)
-    ) {
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(vertical = 0.dp)
-        ) {
-            // 1. Open Asymmetric Patch Bay Import Zone
-            item {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(142.dp)
-                            .background(ConsoleBay)
-                            .clickable(onClick = onPickAudio)
-                    ) {
-                        // Machined corner reticle marks
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val pad = 16.dp.toPx()
-                            val arm = 14.dp.toPx()
-                            val c = HairlineRule
-                            val sw = 1.5.dp.toPx()
-                            drawLine(c, Offset(pad, pad), Offset(pad + arm, pad), sw)
-                            drawLine(c, Offset(pad, pad), Offset(pad, pad + arm), sw)
-                            drawLine(c, Offset(size.width - pad, pad), Offset(size.width - pad - arm, pad), sw)
-                            drawLine(c, Offset(size.width - pad, pad), Offset(size.width - pad, pad + arm), sw)
-                            drawLine(c, Offset(pad, size.height - pad), Offset(pad + arm, size.height - pad), sw)
-                            drawLine(c, Offset(pad, size.height - pad), Offset(pad, size.height - pad - arm), sw)
-                            drawLine(c, Offset(size.width - pad, size.height - pad), Offset(size.width - pad - arm, size.height - pad), sw)
-                            drawLine(c, Offset(size.width - pad, size.height - pad), Offset(size.width - pad, size.height - pad - arm), sw)
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 32.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(18.dp)
-                        ) {
-                            PatchWaveformGlyph(modifier = Modifier.size(48.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    if (media != null && !media.hasVideoTrack) "تم تحميل الملف" else "استيراد صوت",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                                Text(
-                                    if (media != null && !media.hasVideoTrack) media.displayName else "MP3 • WAV • FLAC • M4A",
-                                    style = if (media != null) MaterialTheme.typography.bodySmall else MonoReadoutStyle,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
-                    HorizontalDivider(color = HairlineRule, thickness = 1.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .background(ConsoleWell)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .clickable(onClick = onPickVideo),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            Icon(Icons.Outlined.VideoFile, null, tint = StemBrass, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("فيديو", style = MaterialTheme.typography.labelMedium)
-                        }
-                        Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(HairlineRule))
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .clickable(onClick = onPickBatch),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            Icon(Icons.Outlined.QueueMusic, null, tint = StemSage, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("دفعة متعددة", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                    HorizontalDivider(color = HairlineRule, thickness = 1.dp)
-                }
-            }
-
-            if (vm.isImporting) {
-                item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = SignalVermilion, trackColor = HairlineRule) }
-            }
-            if (!vm.importError.isNullOrBlank()) {
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(Icons.Outlined.ErrorOutline, null, tint = SignalVermilion, modifier = Modifier.size(18.dp))
-                        Text(vm.importError!!, color = SignalVermilion, style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
-
-            // 2. Loaded File / Trim OR Batch List
-            if (vm.batchItems.isNotEmpty()) {
-                item {
-                    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("دفعة جاهزة (${vm.batchItems.size})", style = MaterialTheme.typography.titleMedium)
-                            if (!vm.separationState.isRunning) {
-                                TextButton(onClick = vm::clearBatch) { Text("مسح", color = SignalVermilion) }
-                            }
-                        }
-                        vm.batchItems.forEach { item ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                val dotColor = when (item.status) {
-                                    BatchStatus.DONE -> StemSage
-                                    BatchStatus.FAILED -> SignalVermilion
-                                    BatchStatus.RUNNING -> StemBrass
-                                    BatchStatus.PENDING -> InkPewter
-                                }
-                                LedIndicator(active = item.status != BatchStatus.PENDING, activeColor = dotColor)
-                                Text(item.displayName, style = MaterialTheme.typography.bodySmall, color = InkBone, maxLines = 1, modifier = Modifier.weight(1f))
-                            }
-                            HorizontalDivider(color = HairlineRule.copy(alpha = 0.5f), thickness = 1.dp)
-                        }
-                    }
-                }
-            } else if (media != null) {
-                item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Icon(
-                                if (media.hasVideoTrack) Icons.Outlined.VideoFile else Icons.Outlined.AudioFile,
-                                null, tint = StemBrass, modifier = Modifier.size(18.dp)
-                            )
-                            Text(media.displayName, style = MaterialTheme.typography.bodyMedium, maxLines = 1, modifier = Modifier.weight(1f))
-                            Text(formatDuration(media.durationMs), style = MonoReadoutBrightStyle)
-                        }
-                        if (media.durationMs > 2000L) {
-                            val maxMs = media.durationMs.toFloat()
-                            val s = vm.trimStartMs.toFloat().coerceIn(0f, maxMs)
-                            val e = vm.trimEndMs.toFloat().coerceIn(s, maxMs)
-                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                RangeSlider(
-                                    value = s..e,
-                                    onValueChange = { vm.updateTrim(it.start.toLong(), it.endInclusive.toLong()) },
-                                    valueRange = 0f..maxMs,
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = InkBone,
-                                        activeTrackColor = SignalVermilion,
-                                        inactiveTrackColor = HairlineRule
-                                    )
-                                )
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(formatDuration(s.toLong()), style = MonoReadoutStyle)
-                                    Text(formatDuration(e.toLong()), style = MonoReadoutStyle)
-                                }
-                            }
-                        }
-                    }
-                    HorizontalDivider(color = HairlineRule, thickness = 1.dp)
-                }
-            }
-
-            // 3. Ruled Preset List (NO FilterChip wall!)
-            item {
-                Text(
-                    "وضع المعالجة",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = InkPewter,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                )
-            }
-            items(CloudPreset.entries) { preset ->
-                val sel = activePreset == preset
-                Column {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(if (sel) ConsoleBay else DeskObsidian)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                vm.updateCloudConfig(vm.cloudConfig.copy(selectedPresetId = preset.id))
-                            }
-                            .padding(vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(3.dp)
-                                .height(22.dp)
-                                .background(if (sel) SignalVermilion else Color.Transparent)
-                        )
-                        Spacer(Modifier.width(13.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(preset.label, style = MaterialTheme.typography.titleMedium, color = if (sel) InkBone else InkPewter)
-                            Text(preset.hint, style = MaterialTheme.typography.bodySmall)
-                        }
-                        if (sel) {
-                            Icon(Icons.Outlined.Check, null, tint = SignalVermilion, modifier = Modifier.size(18.dp))
-                        }
-                        Spacer(Modifier.width(16.dp))
-                    }
-                    HorizontalDivider(color = HairlineRule.copy(alpha = 0.6f), thickness = 1.dp)
-                }
-            }
-
-            if (activePreset == CloudPreset.STANDARD) {
-                item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(ConsoleWell)
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(36.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(DeskObsidian)
-                                .border(1.dp, HairlineRule, RoundedCornerShape(6.dp))
-                                .padding(2.dp)
-                        ) {
-                            CloudConfig.supportedModels.forEach { m ->
-                                val sel = vm.cloudConfig.selectedModelId == m.id
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(if (sel) ConsoleElevated else Color.Transparent)
-                                        .clickable { vm.updateCloudConfig(vm.cloudConfig.copy(selectedModelId = m.id)) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(m.label, style = MaterialTheme.typography.labelMedium, color = if (sel) InkBone else InkPewter, maxLines = 1)
-                                }
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("إزالة الصدى (De-Reverb)", style = MaterialTheme.typography.bodyMedium)
-                            Switch(
-                                checked = vm.cloudConfig.applyDereverb,
-                                onCheckedChange = { vm.updateCloudConfig(vm.cloudConfig.copy(applyDereverb = it)) },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = InkBone,
-                                    checkedTrackColor = SignalVermilion,
-                                    uncheckedThumbColor = InkPewter,
-                                    uncheckedTrackColor = DeskObsidian,
-                                    uncheckedBorderColor = HairlineRule
-                                )
-                            )
-                        }
-                    }
-                    HorizontalDivider(color = HairlineRule, thickness = 1.dp)
-                }
-            }
-
-            // 4. Server Quality 3-Segment Hardware Rail
-            item {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("جودة الإخراج والتنزيل", style = MaterialTheme.typography.bodySmall, color = InkPewter)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(38.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(ConsoleWell)
-                            .border(1.dp, HairlineRule, RoundedCornerShape(6.dp))
-                            .padding(2.dp)
-                    ) {
-                        CloudQuality.entries.forEach { q ->
-                            val sel = vm.cloudConfig.selectedQualityId == q.id
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(if (sel) ConsoleElevated else Color.Transparent)
-                                    .clickable { vm.updateCloudConfig(vm.cloudConfig.copy(selectedQualityId = q.id)) },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(q.label, style = MaterialTheme.typography.labelMedium, color = if (sel) InkBone else InkPewter)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 5. Docked Bottom Action Bar
-        HorizontalDivider(color = HairlineRule, thickness = 1.dp)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(ConsoleWell)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (vm.separationState.isRunning) {
-                LinearProgressIndicator(
-                    progress = { vm.separationState.progress.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth(),
-                    color = SignalVermilion,
-                    trackColor = HairlineRule
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(vm.separationState.statusText, style = MaterialTheme.typography.bodySmall, color = InkBone, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { if (vm.batchItems.isNotEmpty()) vm.cancelBatch() else vm.cancelActiveCloudJob() }) {
-                        Icon(Icons.Outlined.Close, null, tint = SignalVermilion, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("إلغاء", color = SignalVermilion)
-                    }
-                }
-            } else {
-                if (!serverReady && (media != null || vm.batchItems.isNotEmpty())) {
-                    OutlinedButton(
-                        onClick = onOpenSettings,
-                        modifier = Modifier.fillMaxWidth().height(44.dp),
-                        border = BorderStroke(1.dp, StemBrass),
-                        shape = RoundedCornerShape(6.dp)
-                    ) {
-                        Icon(Icons.Outlined.QrCodeScanner, null, tint = StemBrass, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("امسح QR من Kaggle للربط", color = StemBrass)
-                    }
-                }
-                if (vm.batchItems.isNotEmpty()) {
-                    Button(
-                        onClick = onStartBatch,
-                        enabled = serverReady,
-                        modifier = Modifier.fillMaxWidth().height(50.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion, disabledContainerColor = ConsoleElevated),
-                        shape = RoundedCornerShape(6.dp)
-                    ) {
-                        Text("ابدأ الدفعة (${vm.batchItems.size})", fontWeight = FontWeight.SemiBold)
-                    }
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        Button(
-                            onClick = onStartSeparation,
-                            enabled = media != null && serverReady,
-                            modifier = Modifier.weight(1f).height(50.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion, disabledContainerColor = ConsoleElevated),
-                            shape = RoundedCornerShape(6.dp)
-                        ) {
-                            Text("ابدأ الفصل", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        }
-                        if (media != null) {
-                            OutlinedButton(
-                                onClick = vm::startJumpcutOnly,
-                                modifier = Modifier.height(50.dp),
-                                border = BorderStroke(1.dp, HairlineRule),
-                                shape = RoundedCornerShape(6.dp)
-                            ) {
-                                Icon(Icons.Outlined.ContentCut, "بدون سيرفر", tint = InkBone, modifier = Modifier.size(18.dp))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LibraryTracklistTab(
-    padding: PaddingValues,
-    projects: List<StudioProject>,
-    projectSizes: Map<String, Long>,
-    projectThumbs: Map<String, FloatArray>,
     onOpenProject: (StudioProject) -> Unit,
-    onRenameProject: (StudioProject, String) -> Unit,
-    onDeleteProject: (StudioProject) -> Unit,
-    onGoToNew: () -> Unit
+    onOpenImport: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenMixer: () -> Unit
 ) {
+    val haptics = LocalHapticFeedback.current
     var renamingProject by remember { mutableStateOf<StudioProject?>(null) }
     var renameText by remember { mutableStateOf("") }
 
-    if (projects.isEmpty()) {
-        Column(
-            modifier = Modifier.fillMaxSize().padding(padding).padding(32.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            PatchWaveformGlyph(modifier = Modifier.size(56.dp))
-            Spacer(Modifier.height(14.dp))
-            Text("المكتبة فاضية", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(4.dp))
-            Text("كل مشاريعك المفصولة بتتحفظ هنا محلياً", style = MaterialTheme.typography.bodySmall)
-            Spacer(Modifier.height(16.dp))
-            OutlinedButton(onClick = onGoToNew, border = BorderStroke(1.dp, HairlineRule), shape = RoundedCornerShape(6.dp)) {
-                Text("استيراد ملف", color = InkBone)
-            }
+    val totalBytes = vm.projectSizes.values.sum()
+    val filtered = vm.savedProjects.filter { p ->
+        val matchesType = when (vm.libraryFilter) {
+            "video" -> p.hasVideoTrack || p.wasTrimmedVideo
+            "podcast" -> p.presetId == CloudPreset.PODCAST.id || p.isJumpcutOnly
+            "songs" -> !p.hasVideoTrack && !p.isJumpcutOnly && p.presetId != CloudPreset.PODCAST.id
+            else -> true
         }
-        return
+        val q = vm.searchQuery.trim()
+        matchesType && (q.isEmpty() || p.title.contains(q, ignoreCase = true))
     }
 
-    val totalBytes = projectSizes.values.sum()
+    Box(modifier = Modifier.fillMaxSize().background(StageBlack)) {
+        // Subtle ambient midnight glow
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(GlowOcean.copy(alpha = 0.28f), Color.Transparent),
+                    center = Offset(size.width * 0.8f, size.height * 0.0f),
+                    radius = size.width * 0.95f
+                )
+            )
+        }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(padding)
-    ) {
-        item {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+        ) {
+            // Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("المشاريع (${projects.size})", style = MaterialTheme.typography.bodySmall, color = InkPewter)
-                Text(AudioGainUtils.formatSizeMb(totalBytes), style = MonoReadoutBrightStyle)
-            }
-            HorizontalDivider(color = HairlineRule, thickness = 1.dp)
-        }
-        items(projects, key = { it.id }) { proj ->
-            var menuOpen by remember { mutableStateOf(false) }
-            val sizeBytes = projectSizes[proj.id] ?: 0L
-            val badge = when {
-                proj.isJumpcutOnly -> "Jumpcut"
-                proj.presetId != CloudPreset.STANDARD.id -> CloudPreset.fromId(proj.presetId).label
-                else -> proj.modelId
-            }
-            Column {
+                Column {
+                    Text("نقي ستوديو", style = MaterialTheme.typography.bodySmall, color = InkMuted)
+                    Text("الأغاني", style = MaterialTheme.typography.headlineSmall.copy(fontSize = 28.sp))
+                }
                 Row(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onOpenProject(proj) }
-                        .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(GlassSoft)
+                        .border(1.dp, GlassStroke, RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenSettings)
+                        .padding(horizontal = 13.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
-                    // Mini waveform thumbnail from binary peak cache
-                    Box(
-                        modifier = Modifier
-                            .width(68.dp)
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(ConsoleBay)
-                            .border(1.dp, HairlineRule, RoundedCornerShape(4.dp))
-                            .padding(horizontal = 4.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        MiniTrackWaveform(
-                            peaks = projectThumbs[proj.id] ?: FloatArray(0),
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
+                    LedIndicator(active = serverReady, activeColor = StemVocals, inactiveColor = StemDrums)
+                    Text(if (serverReady) "GPU جاهز" else "ربط السيرفر", style = MaterialTheme.typography.labelMedium)
+                }
+            }
 
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(proj.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(badge, style = MaterialTheme.typography.bodySmall)
-                            if (sizeBytes > 0L) {
-                                Text(AudioGainUtils.formatSizeMb(sizeBytes), style = MonoReadoutStyle)
-                            }
-                        }
+            // Search bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .height(46.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(GlassSoft)
+                    .border(1.dp, GlassStroke, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(Icons.Outlined.Search, null, tint = InkMuted, modifier = Modifier.size(18.dp))
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (vm.searchQuery.isEmpty()) {
+                        Text("ابحث باسم الأغنية أو الفيديو…", style = MaterialTheme.typography.bodySmall, color = InkSubtle)
                     }
+                    BasicTextField(
+                        value = vm.searchQuery,
+                        onValueChange = vm::updateSearchQuery,
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = InkPrimary),
+                        cursorBrush = SolidColor(StemMusic),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
 
-                    Box {
-                        IconButton(onClick = { menuOpen = true }) {
-                            Icon(Icons.Outlined.MoreVert, "خيارات", tint = InkPewter)
-                        }
-                        DropdownMenu(
-                            expanded = menuOpen,
-                            onDismissRequest = { menuOpen = false },
-                            containerColor = ConsoleElevated
+            // Filter Pills + Storage Readout
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                    val filters = listOf("all" to "الكل", "songs" to "أغاني", "video" to "فيديو", "podcast" to "بودكاست")
+                    items(filters) { (id, lbl) ->
+                        val sel = vm.libraryFilter == id
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (sel) InkPrimary else GlassSoft)
+                                .clickable { vm.updateLibraryFilter(id) }
+                                .padding(horizontal = 14.dp, vertical = 7.dp)
                         ) {
-                            DropdownMenuItem(
-                                text = { Text("إعادة تسمية", color = InkBone) },
-                                onClick = { menuOpen = false; renamingProject = proj; renameText = proj.title }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("حذف", color = SignalVermilion) },
-                                onClick = { menuOpen = false; onDeleteProject(proj) }
-                            )
+                            Text(lbl, style = MaterialTheme.typography.labelMedium, color = if (sel) StageBlack else InkMuted, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
                         }
                     }
                 }
-                HorizontalDivider(color = HairlineRule.copy(alpha = 0.6f), thickness = 1.dp)
+                if (totalBytes > 0L) {
+                    Text(AudioGainUtils.formatSizeMb(totalBytes), style = MonoReadoutStyle, modifier = Modifier.padding(start = 8.dp))
+                }
+            }
+
+            // Content
+            if (filtered.isEmpty()) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        PatchWaveformGlyph(modifier = Modifier.size(62.dp))
+                        Spacer(Modifier.height(16.dp))
+                        Text(if (vm.savedProjects.isEmpty()) "ابدأ أول أغنية أو فيديو" else "مفيش نتائج مطابقة", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(6.dp))
+                        Text("اضغط + تحت عشان تضيف ملف وتفصله في ثواني", style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 112.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // Featured "Continue" banner for most recent project
+                    if (vm.searchQuery.isEmpty() && vm.libraryFilter == "all") {
+                        val hero = filtered.first()
+                        val heroSize = vm.projectSizes[hero.id] ?: 0L
+                        item(key = "hero_${hero.id}") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(24.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            listOf(GlowTeal.copy(alpha = 0.65f), GlowOcean.copy(alpha = 0.35f), GlassSheet)
+                                        )
+                                    )
+                                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(24.dp))
+                                    .clickable {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onOpenProject(hero)
+                                    }
+                                    .padding(16.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(58.dp)
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(Brush.linearGradient(listOf(StemMusic, Color(0xFF0369A1)))),
+                                        contentAlignment = Alignment.Center
+                                    ) { PatchWaveformGlyph(modifier = Modifier.size(30.dp), colorTop = InkPrimary, colorBottom = InkPrimary.copy(alpha = 0.7f)) }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("كمّل شغلك", style = MaterialTheme.typography.labelMedium, color = StemMusic)
+                                        Text(hero.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                                        Text(
+                                            if (heroSize > 0L) "${presetBadge(hero)} • ${AudioGainUtils.formatSizeMb(heroSize)}" else presetBadge(hero),
+                                            style = MonoReadoutStyle
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier.size(44.dp).clip(CircleShape).background(InkPrimary),
+                                        contentAlignment = Alignment.Center
+                                    ) { Icon(Icons.Outlined.PlayArrow, "فتح", tint = StageBlack, modifier = Modifier.size(22.dp)) }
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                        }
+                    }
+
+                    items(filtered, key = { it.id }) { proj ->
+                        var menuOpen by remember { mutableStateOf(false) }
+                        val sz = vm.projectSizes[proj.id] ?: 0L
+                        val coverColors = coverGradient(proj)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable { onOpenProject(proj) }
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(54.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(Brush.linearGradient(coverColors)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                val ic = when {
+                                    proj.hasVideoTrack || proj.wasTrimmedVideo -> Icons.Outlined.VideoFile
+                                    proj.presetId == CloudPreset.PODCAST.id || proj.isJumpcutOnly -> Icons.Outlined.Mic
+                                    else -> Icons.Outlined.MusicNote
+                                }
+                                Icon(ic, null, tint = InkPrimary, modifier = Modifier.size(24.dp))
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(proj.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(presetBadge(proj), style = MaterialTheme.typography.bodySmall, color = coverColors.first())
+                                    if (sz > 0L) Text(AudioGainUtils.formatSizeMb(sz), style = MonoReadoutStyle)
+                                }
+                            }
+                            Box {
+                                IconButton(onClick = { menuOpen = true }) {
+                                    Icon(Icons.Outlined.MoreVert, "خيارات", tint = InkMuted)
+                                }
+                                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, containerColor = GlassSheet) {
+                                    DropdownMenuItem(
+                                        text = { Text("إعادة تسمية", color = InkPrimary) },
+                                        onClick = { menuOpen = false; renamingProject = proj; renameText = proj.title }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("حذف", color = GapCrimson) },
+                                        onClick = { menuOpen = false; vm.deleteProject(proj) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Floating Glass Dock + Big White '+' Button
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(58.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(GlassSheet.copy(alpha = 0.90f))
+                    .border(1.dp, GlassStroke, RoundedCornerShape(999.dp))
+                    .padding(horizontal = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.clickable { },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Outlined.LibraryMusic, null, tint = InkPrimary, modifier = Modifier.size(19.dp))
+                    Text("الأغاني", style = MaterialTheme.typography.labelMedium, color = InkPrimary)
+                }
+                Box(Modifier.width(1.dp).height(20.dp).background(GlassStroke))
+                Row(
+                    modifier = Modifier.clickable(onClick = onOpenMixer),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Outlined.Equalizer, null, tint = InkMuted, modifier = Modifier.size(19.dp))
+                    Text("الميكسر", style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                }
+                Box(Modifier.width(1.dp).height(20.dp).background(GlassStroke))
+                Row(
+                    modifier = Modifier.clickable(onClick = onOpenSettings),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Outlined.QrCodeScanner, null, tint = InkMuted, modifier = Modifier.size(18.dp))
+                    Text("QR", style = MonoReadoutStyle)
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(58.dp)
+                    .clip(CircleShape)
+                    .background(InkPrimary)
+                    .clickable {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onOpenImport()
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Outlined.Add, "إضافة ملف", tint = StageBlack, modifier = Modifier.size(28.dp))
             }
         }
     }
@@ -874,30 +605,294 @@ private fun LibraryTracklistTab(
     renamingProject?.let { proj ->
         AlertDialog(
             onDismissRequest = { renamingProject = null },
-            containerColor = ConsoleBay,
+            containerColor = GlassSheet,
             title = { Text("إعادة تسمية") },
-            text = {
-                OutlinedTextField(
-                    value = renameText,
-                    onValueChange = { renameText = it },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { onRenameProject(proj, renameText); renamingProject = null }) {
-                    Text("حفظ", color = SignalVermilion)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { renamingProject = null }) { Text("إلغاء", color = InkPewter) }
-            }
+            text = { OutlinedTextField(renameText, { renameText = it }, singleLine = true, modifier = Modifier.fillMaxWidth()) },
+            confirmButton = { TextButton(onClick = { vm.renameProject(proj, renameText); renamingProject = null }) { Text("حفظ", color = StemMusic) } },
+            dismissButton = { TextButton(onClick = { renamingProject = null }) { Text("إلغاء", color = InkMuted) } }
         )
     }
 }
 
 @Composable
-private fun SettingsDeskSheet(
+private fun SeparatingProgressScreen(
+    state: SeparationUiState,
+    title: String,
+    onCancel: () -> Unit
+) {
+    val inf = rememberInfiniteTransition(label = "orb")
+    val angle by inf.animateFloat(0f, 360f, infiniteRepeatable(tween(4200, easing = LinearEasing)), label = "angle")
+    val pulse by inf.animateFloat(0.88f, 1.08f, infiniteRepeatable(tween(1800), RepeatMode.Reverse), label = "pulse")
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(StageBlack)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(StemMusic.copy(alpha = 0.24f), GlowMint.copy(alpha = 0.12f), Color.Transparent),
+                    center = Offset(size.width * 0.5f, size.height * 0.42f),
+                    radius = size.width * 0.9f * pulse
+                )
+            )
+        }
+
+        Column(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 26.dp, vertical = 22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("جاري المعالجة", style = MaterialTheme.typography.titleMedium)
+                Text("GPU", style = MonoReadoutBrightStyle.copy(color = StemMusic))
+            }
+
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(modifier = Modifier.size(210.dp), contentAlignment = Alignment.Center) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val stroke = 5.dp.toPx()
+                        val arcSize = Size(size.width - stroke * 2, size.height - stroke * 2)
+                        drawCircle(color = Color.White.copy(alpha = 0.08f), style = Stroke(width = stroke))
+                        rotate(angle) {
+                            drawArc(
+                                brush = Brush.sweepGradient(listOf(StemVocals, StemMusic, Color.Transparent)),
+                                startAngle = 0f,
+                                sweepAngle = 210f,
+                                useCenter = false,
+                                topLeft = Offset(stroke, stroke),
+                                size = arcSize,
+                                style = Stroke(width = stroke, cap = StrokeCap.Round)
+                            )
+                        }
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("${(state.progress.coerceIn(0f, 1f) * 100).toInt()}%", style = MonoReadoutBrightStyle.copy(fontSize = 34.sp, fontWeight = FontWeight.Bold))
+                        Spacer(Modifier.height(6.dp))
+                        PatchWaveformGlyph(modifier = Modifier.size(34.dp))
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
+                Text(state.statusText.ifBlank { "جاري فصل المسارات…" }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+                Spacer(Modifier.height(6.dp))
+                Text(title, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "تقدر تقفل التطبيق، وهنبعتلك إشعار أول ما يجهز.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = InkSubtle,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            OutlinedButton(
+                onClick = onCancel,
+                modifier = Modifier.fillMaxWidth().height(50.dp),
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, GapCrimson.copy(alpha = 0.55f))
+            ) {
+                Text("إلغاء المهمة", color = GapCrimson, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImportBottomSheet(
+    vm: NaqiViewModel,
+    serverReady: Boolean,
+    onPickAudio: () -> Unit,
+    onPickVideo: () -> Unit,
+    onPickBatch: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onStartSeparation: () -> Unit,
+    onStartBatch: () -> Unit,
+    onStartJumpcut: () -> Unit
+) {
+    val media = vm.importedMedia
+    val cfg = vm.cloudConfig
+    val activePreset = cfg.preset
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("إضافة ملف جديد", style = MaterialTheme.typography.headlineSmall)
+
+        // 3 source tiles
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            SourceTile(Modifier.weight(1f), Icons.Outlined.AudioFile, "صوت", StemVocals, onPickAudio)
+            SourceTile(Modifier.weight(1f), Icons.Outlined.VideoFile, "فيديو", StemDrums, onPickVideo)
+            SourceTile(Modifier.weight(1f), Icons.Outlined.QueueMusic, "دفعة", StemMusic, onPickBatch)
+        }
+
+        if (vm.isImporting) LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = StemMusic)
+        if (!vm.importError.isNullOrBlank()) Text(vm.importError!!, color = GapCrimson, style = MaterialTheme.typography.bodySmall)
+
+        if (vm.batchItems.isNotEmpty()) {
+            Text("دفعة مختارة (${vm.batchItems.size} ملفات)", style = MaterialTheme.typography.titleMedium, color = StemMusic)
+            TextButton(onClick = vm::clearBatch) { Text("مسح القائمة", color = GapCrimson) }
+        } else if (media != null) {
+            Column(
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(GlassSoft).padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(if (media.hasVideoTrack) Icons.Outlined.VideoFile else Icons.Outlined.AudioFile, null, tint = StemMusic, modifier = Modifier.size(18.dp))
+                    Text(media.displayName, style = MaterialTheme.typography.titleMedium, maxLines = 1, modifier = Modifier.weight(1f))
+                    Text(formatDuration(media.durationMs), style = MonoReadoutStyle)
+                }
+                if (media.durationMs > 2000L) {
+                    val maxMs = media.durationMs.toFloat()
+                    val s = vm.trimStartMs.toFloat().coerceIn(0f, maxMs)
+                    val e = vm.trimEndMs.toFloat().coerceIn(s, maxMs)
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        RangeSlider(
+                            value = s..e,
+                            onValueChange = { vm.updateTrim(it.start.toLong(), it.endInclusive.toLong()) },
+                            valueRange = 0f..maxMs,
+                            colors = SliderDefaults.colors(thumbColor = InkPrimary, activeTrackColor = StemMusic)
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(formatDuration(s.toLong()), style = MonoReadoutStyle)
+                            Text(formatDuration(e.toLong()), style = MonoReadoutStyle)
+                        }
+                    }
+                }
+            }
+        }
+
+        Text("اختار الوضع", style = MaterialTheme.typography.bodySmall)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            CloudPreset.entries.forEach { preset ->
+                val sel = activePreset == preset
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (sel) StemMusic.copy(alpha = 0.16f) else GlassSoft)
+                        .border(1.dp, if (sel) StemMusic.copy(alpha = 0.6f) else Color.Transparent, RoundedCornerShape(16.dp))
+                        .clickable { vm.updateCloudConfig(cfg.copy(selectedPresetId = preset.id)) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(preset.label, style = MaterialTheme.typography.titleMedium, color = if (sel) InkPrimary else InkMuted)
+                        Text(preset.hint, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (sel) Box(Modifier.size(10.dp).clip(CircleShape).background(StemMusic))
+                }
+            }
+        }
+
+        if (activePreset == CloudPreset.STANDARD) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                CloudConfig.supportedModels.forEach { m ->
+                    val sel = cfg.selectedModelId == m.id
+                    Surface(
+                        onClick = { vm.updateCloudConfig(cfg.copy(selectedModelId = m.id)) },
+                        modifier = Modifier.weight(1f),
+                        color = if (sel) InkPrimary else GlassSoft,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(m.label, style = MaterialTheme.typography.labelMedium, color = if (sel) StageBlack else InkMuted, textAlign = TextAlign.Center, modifier = Modifier.padding(vertical = 8.dp), maxLines = 1)
+                    }
+                }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("إزالة الصدى (De-Reverb)", style = MaterialTheme.typography.bodyMedium)
+                Switch(
+                    checked = cfg.applyDereverb,
+                    onCheckedChange = { vm.updateCloudConfig(cfg.copy(applyDereverb = it)) },
+                    colors = SwitchDefaults.colors(checkedThumbColor = InkPrimary, checkedTrackColor = StemVocals)
+                )
+            }
+        }
+
+        Text("صيغة المسارات المرجعة من السيرفر", style = MaterialTheme.typography.bodySmall)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(CloudOutputFormat.entries) { fmt ->
+                val sel = cfg.selectedOutputFormatId == fmt.id
+                Surface(
+                    onClick = { vm.updateCloudConfig(cfg.copy(selectedOutputFormatId = fmt.id)) },
+                    color = if (sel) InkPrimary else GlassSoft,
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(fmt.label, style = MonoReadoutBrightStyle, color = if (sel) StageBlack else InkPrimary, fontWeight = FontWeight.Bold)
+                        Text(fmt.hint, style = MaterialTheme.typography.bodySmall, color = if (sel) StageBlack.copy(alpha = 0.65f) else InkMuted)
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(14.dp)).background(GlassSoft).padding(3.dp)
+        ) {
+            CloudQuality.entries.forEach { q ->
+                val sel = cfg.selectedQualityId == q.id
+                Box(
+                    modifier = Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(11.dp)).background(if (sel) InkPrimary else Color.Transparent).clickable { vm.updateCloudConfig(cfg.copy(selectedQualityId = q.id)) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(q.label, style = MaterialTheme.typography.labelMedium, color = if (sel) StageBlack else InkMuted, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                }
+            }
+        }
+
+        if (!serverReady) {
+            OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth().height(46.dp), shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, StemDrums)) {
+                Icon(Icons.Outlined.QrCodeScanner, null, tint = StemDrums, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("امسح QR من Kaggle للربط أولاً", color = StemDrums)
+            }
+        }
+
+        if (vm.batchItems.isNotEmpty()) {
+            Button(onClick = onStartBatch, enabled = serverReady, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(18.dp), colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = StageBlack)) {
+                Text("ابدأ الدفعة (${vm.batchItems.size})", fontWeight = FontWeight.Bold)
+            }
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = onStartSeparation, enabled = media != null && serverReady, modifier = Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(18.dp), colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = StageBlack)) {
+                    Text("ابدأ الفصل الآن", fontWeight = FontWeight.Bold)
+                }
+                if (media != null) {
+                    OutlinedButton(onClick = onStartJumpcut, modifier = Modifier.height(52.dp), shape = RoundedCornerShape(18.dp), border = BorderStroke(1.dp, GlassStroke)) {
+                        Icon(Icons.Outlined.ContentCut, "شيل السكاتات محلياً", tint = StemVocals, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourceTile(modifier: Modifier, icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, tint: Color, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier.height(74.dp),
+        color = GlassSoft,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, GlassStroke)
+    ) {
+        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(icon, label, tint = tint, modifier = Modifier.size(22.dp))
+            Spacer(Modifier.height(4.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium)
+        }
+    }
+}
+
+@Composable
+private fun ServerQrSheet(
     config: CloudConfig,
     testMessage: String?,
     isTesting: Boolean,
@@ -913,101 +908,59 @@ private fun SettingsDeskSheet(
     var token by remember(config.apiToken) { mutableStateOf(config.apiToken) }
     val isPlainHttp = url.trim().startsWith("http://", ignoreCase = true)
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp)
-            .padding(bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Text("إعدادات السيرفر", style = MaterialTheme.typography.headlineSmall)
-
-        Button(
-            onClick = onScanQr,
-            modifier = Modifier.fillMaxWidth().height(48.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = SignalVermilionDim),
-            border = BorderStroke(1.dp, SignalVermilion),
-            shape = RoundedCornerShape(6.dp)
-        ) {
-            Icon(Icons.Outlined.QrCodeScanner, null, tint = SignalVermilion, modifier = Modifier.size(18.dp))
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("ربط السيرفر", style = MaterialTheme.typography.headlineSmall)
+            Text("GPU CLOUD", style = MonoReadoutStyle.copy(color = StemVocals))
+        }
+        Button(onClick = onScanQr, modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = StageBlack)) {
+            Icon(Icons.Outlined.QrCodeScanner, null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text("مسح QR Code من Kaggle", color = InkBone, fontWeight = FontWeight.SemiBold)
+            Text("مسح QR Code من Kaggle", fontWeight = FontWeight.Bold)
         }
-
-        OutlinedTextField(
-            value = url,
-            onValueChange = { url = it; onSave(config.copy(serverUrl = it, apiToken = token)) },
-            label = { Text("Server URL") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
+        OutlinedTextField(value = url, onValueChange = { url = it; onSave(config.copy(serverUrl = it, apiToken = token)) }, label = { Text("Server URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         if (isPlainHttp) {
-            Text(
-                "تنبيه: Android 9+ يمنع روابط http:// العامة. استخدم https:// (مثل trycloudflare.com).",
-                style = MaterialTheme.typography.bodySmall,
-                color = StemBrass
-            )
+            Text("Android 9+ يمنع روابط http:// العامة — استخدم https://.", style = MaterialTheme.typography.bodySmall, color = StemDrums)
         }
-        OutlinedTextField(
-            value = token,
-            onValueChange = { token = it; onSave(config.copy(serverUrl = url, apiToken = it)) },
-            label = { Text("API Token") },
-            visualTransformation = PasswordVisualTransformation(),
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
-
+        OutlinedTextField(value = token, onValueChange = { token = it; onSave(config.copy(serverUrl = url, apiToken = it)) }, label = { Text("API Token") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(
-                onClick = onTest,
-                enabled = !isTesting,
-                modifier = Modifier.weight(1f).height(44.dp),
-                border = BorderStroke(1.dp, HairlineRule),
-                shape = RoundedCornerShape(6.dp)
-            ) {
-                if (isTesting) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = InkBone)
-                } else {
-                    Text("اختبار", color = InkBone)
-                }
+            OutlinedButton(onClick = onTest, enabled = !isTesting, modifier = Modifier.weight(1f).height(46.dp), shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, GlassStroke)) {
+                if (isTesting) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = InkPrimary) else Text("اختبار", color = InkPrimary)
             }
-            Button(
-                onClick = onDone,
-                modifier = Modifier.weight(1f).height(44.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = SignalVermilion),
-                shape = RoundedCornerShape(6.dp)
-            ) { Text("حفظ", fontWeight = FontWeight.SemiBold) }
+            Button(onClick = onDone, modifier = Modifier.weight(1f).height(46.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = StemMusic, contentColor = StageBlack)) {
+                Text("حفظ", fontWeight = FontWeight.Bold)
+            }
         }
-
         if (!testMessage.isNullOrBlank()) {
+            val ok = testMessage.startsWith("متصل")
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                val ok = testMessage.startsWith("متصل")
-                LedIndicator(active = true, activeColor = if (ok) StemSage else SignalVermilion)
-                Text(testMessage, style = MaterialTheme.typography.bodySmall, color = if (ok) StemSage else SignalVermilion)
+                LedIndicator(active = true, activeColor = if (ok) StemVocals else GapCrimson)
+                Text(testMessage, style = MaterialTheme.typography.bodySmall, color = if (ok) StemVocals else GapCrimson)
             }
         }
-
-        HorizontalDivider(color = HairlineRule, thickness = 1.dp)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                cacheMessage ?: "الكاش المؤقت: ${AudioGainUtils.formatSizeMb(cacheSizeBytes)}",
-                style = MonoReadoutStyle
-            )
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(cacheMessage ?: "الكاش: ${AudioGainUtils.formatSizeMb(cacheSizeBytes)}", style = MonoReadoutStyle)
             TextButton(onClick = onClearCache) {
-                Icon(Icons.Outlined.CleaningServices, null, modifier = Modifier.size(15.dp), tint = StemBrass)
+                Icon(Icons.Outlined.CleaningServices, null, modifier = Modifier.size(15.dp), tint = StemDrums)
                 Spacer(Modifier.width(4.dp))
-                Text("تنظيف الكاش", color = StemBrass)
+                Text("تنظيف الكاش", color = StemDrums)
             }
         }
-        Text(
-            "نقي ستوديو ${BuildConfig.VERSION_NAME} • بدون إعلانات أو تتبع • تُحفظ بياناتك محلياً فقط.",
-            style = MaterialTheme.typography.bodySmall
-        )
+        Text("نقي ستوديو ${BuildConfig.VERSION_NAME} • بدون إعلانات أو تتبع • ملفاتك على جهازك فقط.", style = MaterialTheme.typography.bodySmall)
     }
+}
+
+private fun presetBadge(proj: StudioProject): String = when {
+    proj.isJumpcutOnly -> "Jumpcut"
+    proj.presetId != CloudPreset.STANDARD.id -> CloudPreset.fromId(proj.presetId).label
+    else -> proj.modelId.uppercase().take(10)
+}
+
+private fun coverGradient(proj: StudioProject): List<Color> = when {
+    proj.hasVideoTrack || proj.wasTrimmedVideo -> listOf(StemDrums, Color(0xFF92400E))
+    proj.presetId == CloudPreset.PODCAST.id || proj.isJumpcutOnly -> listOf(StemVocals, Color(0xFF065F46))
+    proj.presetId == CloudPreset.ACAPELLA.id -> listOf(StemBass, Color(0xFF881337))
+    else -> listOf(StemMusic, Color(0xFF0369A1))
 }
 
 private fun formatDuration(durationMs: Long): String {

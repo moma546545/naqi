@@ -4,20 +4,9 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Anodized Mastering Desk waveform mark -->
-    <path
-        android:fillColor="#9CC0B1"
-        android:pathData="M28,46h5v16h-5z" />
-    <path
-        android:fillColor="#F2EFE9"
-        android:pathData="M39.5,35h5v38h-5z" />
-    <path
-        android:fillColor="#E84A2F"
-        android:pathData="M51.5,25h5v58h-5z" />
-    <path
-        android:fillColor="#D4A24C"
-        android:pathData="M63.5,37h5v34h-5z" />
-    <path
-        android:fillColor="#D4A24C"
-        android:pathData="M75,47h5v14h-5z" />
+    <path android:fillColor="#34D399" android:pathData="M28,44h6v20h-6z" />
+    <path android:fillColor="#38BDF8" android:pathData="M40,34h6v40h-6z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M52,25h6v58h-6z" />
+    <path android:fillColor="#38BDF8" android:pathData="M64,35h6v38h-6z" />
+    <path android:fillColor="#34D399" android:pathData="M76,45h6v18h-6z" />
 </vector>

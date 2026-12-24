@@ -152,16 +152,46 @@ def _bitrate_for_quality(quality_key: str) -> str:
     return {"fast": "128k", "balanced": "192k", "quality": "320k"}.get(quality_key, "192k")
 
 
-def get_separator(model_filename: str, quality_key: str = "balanced") -> Separator:
+def _opus_bitrate_for_quality(quality_key: str) -> str:
+    return {"fast": "96k", "balanced": "128k", "quality": "192k"}.get(quality_key, "128k")
+
+
+def _sep_format_for_target(target_fmt: str) -> str:
+    return "MP3" if target_fmt == "mp3" else "FLAC"
+
+
+def transcode_stem_if_needed(src: Path, target_fmt: str, quality_key: str, out_dir: Path, stem_key: str) -> Path:
+    fmt = target_fmt.lower()
+    if fmt in ("mp3", "flac") and src.suffix.lower() == f".{fmt}":
+        return src
+    dst = out_dir / f"{stem_key}_final.{fmt}"
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src)]
+    if fmt == "flac":
+        cmd.extend(["-c:a", "flac", "-compression_level", "5"])
+    elif fmt == "wav":
+        cmd.extend(["-c:a", "pcm_s24le"])
+    elif fmt == "m4a":
+        cmd.extend(["-c:a", "aac", "-b:a", _bitrate_for_quality(quality_key)])
+    elif fmt == "ogg":
+        cmd.extend(["-c:a", "libopus", "-b:a", _opus_bitrate_for_quality(quality_key)])
+    else:
+        cmd.extend(["-c:a", "libmp3lame", "-b:a", _bitrate_for_quality(quality_key)])
+    cmd.append(str(dst))
+    subprocess.run(cmd, check=True)
+    return dst if dst.exists() else src
+
+
+def get_separator(model_filename: str, quality_key: str = "balanced", sep_format: str = "MP3") -> Separator:
     params = QUALITY_PARAMS.get(quality_key, QUALITY_PARAMS["balanced"])
     bitrate = _bitrate_for_quality(quality_key)
-    if _state["separator"] is None or _state["quality_key"] != quality_key:
+    cache_key = f"{quality_key}:{sep_format}"
+    if _state["separator"] is None or _state["quality_key"] != cache_key:
         _state["separator"] = None
         _state["loaded_model"] = None
         release_cuda_cache()
         _state["separator"] = Separator(
             model_file_dir=MODEL_CACHE_DIR,
-            output_format="MP3",
+            output_format=sep_format,
             output_bitrate=bitrate,
             use_autocast=True,
             normalization_threshold=0.94,
@@ -173,10 +203,10 @@ def get_separator(model_filename: str, quality_key: str = "balanced") -> Separat
                 "segments_enabled": True,
             },
         )
-        _state["quality_key"] = quality_key
+        _state["quality_key"] = cache_key
     if _state["loaded_model"] != model_filename:
         t0 = time.time()
-        print(f"[MODEL] Loading {model_filename} (profile={quality_key}) ...")
+        print(f"[MODEL] Loading {model_filename} (profile={cache_key}) ...")
         _state["separator"].load_model(model_filename=model_filename)
         _state["loaded_model"] = model_filename
         print(f"[MODEL] Loaded in {time.time() - t0:.1f}s")
@@ -209,9 +239,10 @@ def separate_with_oom_fallback(
     out_dir: Path,
     quality_key: str,
     job_id: str,
+    sep_format: str = "MP3",
 ) -> tuple[list[Path], str]:
     try:
-        sep = get_separator(model_filename, quality_key)
+        sep = get_separator(model_filename, quality_key, sep_format)
         apply_output_dir(sep, out_dir)
         outs = sep.separate(str(input_path))
         return [resolve_output_file(name, out_dir) for name in outs], quality_key
@@ -223,18 +254,18 @@ def separate_with_oom_fallback(
         _state["separator"] = None
         _state["loaded_model"] = None
         release_cuda_cache()
-        sep = get_separator(model_filename, "low_vram")
+        sep = get_separator(model_filename, "low_vram", sep_format)
         apply_output_dir(sep, out_dir)
         outs = sep.separate(str(input_path))
         return [resolve_output_file(name, out_dir) for name in outs], "low_vram"
 
 
-def run_dereverb_pass(vocals_path: Path, out_dir: Path, quality_key: str, job_id: str, cleanup_list: list[Path]) -> Path:
+def run_dereverb_pass(vocals_path: Path, out_dir: Path, quality_key: str, job_id: str, cleanup_list: list[Path], sep_format: str = "MP3") -> Path:
     for candidate in (DEREVERB_MODEL, DEREVERB_FALLBACK):
         try:
             sub = out_dir / "dereverb"
             sub.mkdir(exist_ok=True)
-            resolved, _ = separate_with_oom_fallback(candidate, vocals_path, sub, quality_key, job_id)
+            resolved, _ = separate_with_oom_fallback(candidate, vocals_path, sub, quality_key, job_id, sep_format)
             cleanup_list.extend(resolved)
             for p in resolved:
                 if p.exists() and any(k in p.name.lower() for k in ("no_reverb", "noreverb", "dry")):
@@ -247,21 +278,24 @@ def run_dereverb_pass(vocals_path: Path, out_dir: Path, quality_key: str, job_id
     return vocals_path
 
 
-def mix_instrumental_with_ffmpeg(non_vocal_paths: list[Path], out_mp3: Path, bitrate: str = "192k") -> Path | None:
+def mix_instrumental_with_ffmpeg(non_vocal_paths: list[Path], out_path: Path, bitrate: str = "192k") -> Path | None:
     existing = [p for p in non_vocal_paths if p.exists()]
     if not existing:
         return None
     if len(existing) == 1:
-        shutil.copy2(existing[0], out_mp3)
-        return out_mp3
+        shutil.copy2(existing[0], out_path)
+        return out_path
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
     for p in existing:
         cmd.extend(["-i", str(p)])
     inputs_label = "".join(f"[{i}:a]" for i in range(len(existing)))
     filter_expr = f"{inputs_label}amix=inputs={len(existing)}:duration=longest:normalize=0,alimiter=limit=0.95"
-    cmd.extend(["-filter_complex", filter_expr, "-c:a", "libmp3lame", "-b:a", bitrate, str(out_mp3)])
+    if out_path.suffix.lower() == ".flac":
+        cmd.extend(["-filter_complex", filter_expr, "-c:a", "flac", "-compression_level", "5", str(out_path)])
+    else:
+        cmd.extend(["-filter_complex", filter_expr, "-c:a", "libmp3lame", "-b:a", bitrate, str(out_path)])
     subprocess.run(cmd, check=True)
-    return out_mp3 if out_mp3.exists() else None
+    return out_path if out_path.exists() else None
 
 
 def classify_stem_name(filename: str) -> str | None:
@@ -290,6 +324,7 @@ def process_job_worker(
     preset_id: str,
     quality_key: str,
     apply_dereverb: bool,
+    output_format: str = "mp3",
 ) -> None:
     job_dir = in_path.parent
     out_dir = job_dir / "out"
@@ -299,6 +334,7 @@ def process_job_worker(
     effective_dereverb = bool(apply_dereverb or preset["force_dereverb"])
     is_multi_stem = bool(preset["multi_stem"])
     spec = SUPPORTED_MODELS[effective_model_id]
+    sep_fmt = _sep_format_for_target(output_format)
     all_resolved: list[Path] = []
 
     try:
@@ -307,12 +343,12 @@ def process_job_worker(
             t_sep = time.time()
             set_job(job_id, status="separating")
             resolved_outputs, used_profile = separate_with_oom_fallback(
-                spec["filename"], in_path, out_dir, quality_key, job_id
+                spec["filename"], in_path, out_dir, quality_key, job_id, sep_fmt
             )
             all_resolved.extend(resolved_outputs)
             print(
                 f"[JOB {job_id}] Separation took {time.time() - t_sep:.1f}s "
-                f"| model={effective_model_id} | profile={used_profile} | outputs={[str(p) for p in resolved_outputs]}"
+                f"| model={effective_model_id} | profile={used_profile} | fmt={output_format} | outputs={[str(p) for p in resolved_outputs]}"
             )
 
             stems_map: dict[str, Path] = {}
@@ -328,7 +364,8 @@ def process_job_worker(
                     raise RuntimeError(f"Expected multi-stems, got: {[str(p) for p in resolved_outputs]}")
                 non_vocals = [p for k, p in stems_map.items() if k != "vocals" and k != "instrumental"]
                 if "instrumental" not in stems_map:
-                    inst_mix = mix_instrumental_with_ffmpeg(non_vocals, out_dir / "instrumental_mix.mp3", _bitrate_for_quality(used_profile))
+                    mix_ext = "mp3" if sep_fmt == "MP3" else "flac"
+                    inst_mix = mix_instrumental_with_ffmpeg(non_vocals, out_dir / f"instrumental_mix.{mix_ext}", _bitrate_for_quality(used_profile))
                     if inst_mix is not None:
                         stems_map["instrumental"] = inst_mix
             else:
@@ -344,14 +381,18 @@ def process_job_worker(
                 set_job(job_id, status="dereverb")
                 t_dr = time.time()
                 stems_map["vocals"] = run_dereverb_pass(
-                    stems_map["vocals"], out_dir, used_profile, job_id, all_resolved
+                    stems_map["vocals"], out_dir, used_profile, job_id, all_resolved, sep_fmt
                 )
                 print(f"[JOB {job_id}] De-reverb took {time.time() - t_dr:.1f}s")
 
         set_job(job_id, status="packing")
+        final_stems: dict[str, Path] = {}
+        for key, path in stems_map.items():
+            if path.exists():
+                final_stems[key] = transcode_stem_if_needed(path, output_format, quality_key, out_dir, key)
         zip_path = job_dir / "stems.zip"
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
-            for key, path in stems_map.items():
+            for key, path in final_stems.items():
                 if path.exists():
                     zf.write(path, arcname=f"{key}{path.suffix.lower()}")
 
@@ -401,6 +442,7 @@ async def create_job(
     dereverb: str = Form("false"),
     preset: str = Form("standard"),
     quality: str = Form("balanced"),
+    output_format: str = Form("mp3"),
     authorization: str | None = Header(default=None),
 ):
     verify_token(authorization)
@@ -410,6 +452,9 @@ async def create_job(
     quality_key = quality.strip().lower()
     if quality_key not in ("fast", "balanced", "quality"):
         quality_key = "balanced"
+    out_fmt = output_format.strip().lower()
+    if out_fmt not in ("mp3", "flac", "m4a", "ogg", "wav"):
+        out_fmt = "mp3"
     if preset_id == "standard" and model_id not in SUPPORTED_MODELS:
         raise HTTPException(status_code=400, detail=f"Unsupported model_id: {model_id}")
 
@@ -429,7 +474,7 @@ async def create_job(
 
     print(
         f"[JOB {job_id}] Queued ({len(data) / 1048576:.2f} MB) "
-        f"| preset={preset_id} | model={model_id} | quality={quality_key} | dereverb={apply_dereverb}"
+        f"| preset={preset_id} | model={model_id} | quality={quality_key} | fmt={out_fmt} | dereverb={apply_dereverb}"
     )
     with _jobs_lock:
         _jobs[job_id] = {
@@ -444,7 +489,7 @@ async def create_job(
 
     threading.Thread(
         target=process_job_worker,
-        args=(job_id, in_path, model_id, preset_id, quality_key, apply_dereverb),
+        args=(job_id, in_path, model_id, preset_id, quality_key, apply_dereverb, out_fmt),
         daemon=True,
     ).start()
 
@@ -572,6 +617,7 @@ def run_api():
 threading.Thread(target=run_api, daemon=True).start()
 time.sleep(2)
 
+print(f"Starting FastAPI on 127.0.0.1:{PORT} and Cloudflare tunnel...", flush=True)
 tunnel = subprocess.Popen(
     [str(cloudflared_bin), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}"],
     stdout=subprocess.PIPE,
@@ -588,16 +634,23 @@ try:
         m = url_pattern.search(line)
         if m and public_url is None:
             public_url = m.group(0)
-            print("\n" + "=" * 64)
-            print("  NAQI STUDIO — KAGGLE GPU SERVER READY! (v1.1 Presets + QR)")
-            print("=" * 64)
-            print(f"  Server URL : {public_url}")
-            print(f"  API Token  : {API_TOKEN}")
-            print(f"  CUDA GPU   : {cuda_ok}")
-            print(f"  Presets    : {', '.join(PRESET_CONFIGS.keys())}")
-            print("=" * 64)
+            print("\n" + "=" * 64, flush=True)
+            print("  NAQI STUDIO — KAGGLE GPU SERVER READY! (v1.1 Presets + QR)", flush=True)
+            print("=" * 64, flush=True)
+            print(f"  Server URL : {public_url}", flush=True)
+            print(f"  API Token  : {API_TOKEN}", flush=True)
+            print(f"  CUDA GPU   : {cuda_ok}", flush=True)
+            print(f"  Presets    : {', '.join(PRESET_CONFIGS.keys())}", flush=True)
+            print("=" * 64, flush=True)
             show_pairing_qr(public_url, API_TOKEN)
-            print("  Keep this cell running while using the app.\n")
+            print("  Keep this cell running while using the app.\n", flush=True)
+        elif public_url is None:
+            low = line.lower()
+            if any(k in low for k in ("err", "failed", "unable", "timeout", "denied")):
+                print(f"[cloudflared] {line.strip()}", flush=True)
+    if public_url is None:
+        rc = tunnel.wait(timeout=5)
+        print(f"[cloudflared] Tunnel exited early (code={rc}) without returning a URL.", flush=True)
 except KeyboardInterrupt:
     print("Stopping tunnel...")
 finally:

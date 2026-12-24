@@ -51,5 +51,10 @@ class CloudConfigTest {
         assertEquals(CloudQuality.FAST, CloudQuality.fromId("fast"))
         assertEquals(CloudQuality.QUALITY, CloudQuality.fromId("quality"))
         assertEquals(CloudQuality.BALANCED, CloudQuality.fromId("unknown"))
+
+        assertEquals(com.naqistudio.app.ml.cloud.CloudOutputFormat.FLAC, com.naqistudio.app.ml.cloud.CloudOutputFormat.fromId("flac"))
+        assertEquals(com.naqistudio.app.ml.cloud.CloudOutputFormat.OGG, com.naqistudio.app.ml.cloud.CloudOutputFormat.fromId("ogg"))
+        assertEquals(com.naqistudio.app.ml.cloud.CloudOutputFormat.WAV, com.naqistudio.app.ml.cloud.CloudOutputFormat.fromId("wav"))
+        assertEquals(com.naqistudio.app.ml.cloud.CloudOutputFormat.MP3, com.naqistudio.app.ml.cloud.CloudOutputFormat.fromId("nope"))
     }
 }

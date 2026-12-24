@@ -133,7 +133,8 @@ object GapRemoverEngine {
         segments: List<KeepSegment>,
         crossfadeMs: Long = 35L,
         speedUpFactor: Float = 2.0f,
-        applyHeadroom: Boolean = true
+        applyHeadroom: Boolean = true,
+        outputFormat: WavWriter.Format = WavWriter.Format.PCM_16
     ): File {
         val header = AudioGainUtils.readWavHeader(inputWav)
         val gain = if (applyHeadroom) {
@@ -146,7 +147,7 @@ object GapRemoverEngine {
         val fadeFrames = maxOf(0, ((crossfadeMs * sr) / 1000L).toInt())
 
         outputWav.parentFile?.mkdirs()
-        WavWriter(outputWav, sr, ch, WavWriter.Format.PCM_16).use { writer ->
+        WavWriter(outputWav, sr, ch, outputFormat).use { writer ->
             RandomAccessFile(inputWav, "r").use { raf ->
                 for (seg in segments) {
                     when (seg.action) {
@@ -173,7 +174,8 @@ object GapRemoverEngine {
         vocalsGain: Float,
         instrumentalGain: Float,
         crossfadeMs: Long = 35L,
-        speedUpFactor: Float = 2.0f
+        speedUpFactor: Float = 2.0f,
+        outputFormat: WavWriter.Format = WavWriter.Format.PCM_16
     ): File {
         val vHdr = AudioGainUtils.readWavHeader(vocalsWav)
         val iHdr = AudioGainUtils.readWavHeader(instrumentalWav)
@@ -187,7 +189,7 @@ object GapRemoverEngine {
         val globalGain = AudioGainUtils.computeHeadroomGain(estGlobalPeak)
 
         outputMixWav.parentFile?.mkdirs()
-        WavWriter(outputMixWav, sr, ch, WavWriter.Format.PCM_16).use { writer ->
+        WavWriter(outputMixWav, sr, ch, outputFormat).use { writer ->
             RandomAccessFile(vocalsWav, "r").use { vRaf ->
                 RandomAccessFile(instrumentalWav, "r").use { iRaf ->
                     for (seg in segments) {
@@ -319,6 +321,11 @@ object GapRemoverEngine {
         val totalFrames = header.totalFrames
         if (totalFrames <= 0L) return wavFile
 
+        val outFmt = when {
+            header.audioFormat == 3 -> WavWriter.Format.FLOAT_32
+            header.bitsPerSample == 24 -> WavWriter.Format.PCM_24
+            else -> WavWriter.Format.PCM_16
+        }
         val sr = header.sampleRateHz
         val ch = header.channels
         val fadeInFrames = ((fadeInMs.coerceAtLeast(0L) * sr) / 1000L).coerceAtMost(totalFrames / 2)
@@ -326,7 +333,7 @@ object GapRemoverEngine {
         val buf = ByteArray(STREAM_BLOCK_FRAMES * header.bytesPerFrame)
         val tmpOut = File(wavFile.parentFile, "${wavFile.name}.master.tmp")
 
-        WavWriter(tmpOut, sr, ch, WavWriter.Format.PCM_16).use { writer ->
+        WavWriter(tmpOut, sr, ch, outFmt).use { writer ->
             RandomAccessFile(wavFile, "r").use { raf ->
                 raf.seek(header.dataOffset)
                 var framePos = 0L
@@ -338,10 +345,20 @@ object GapRemoverEngine {
                     val sampleCount = framesRead * ch
                     val floats = FloatArray(sampleCount)
                     val le = ByteBuffer.wrap(buf, 0, read).order(ByteOrder.LITTLE_ENDIAN)
-                    if (header.audioFormat == 3) {
-                        repeat(sampleCount) { floats[it] = le.float }
-                    } else {
-                        repeat(sampleCount) { floats[it] = le.short / 32768.0f }
+                    when {
+                        header.audioFormat == 3 -> repeat(sampleCount) { floats[it] = le.float }
+                        header.bitsPerSample == 24 -> {
+                            var off = 0
+                            repeat(sampleCount) {
+                                val b0 = buf[off].toInt() and 0xFF
+                                val b1 = buf[off + 1].toInt() and 0xFF
+                                val b2 = buf[off + 2].toInt()
+                                val s24 = (b2 shl 16) or (b1 shl 8) or b0
+                                floats[it] = s24 / 8388608.0f
+                                off += 3
+                            }
+                        }
+                        else -> repeat(sampleCount) { floats[it] = le.short / 32768.0f }
                     }
                     for (f in 0 until framesRead) {
                         val absFrame = framePos + f

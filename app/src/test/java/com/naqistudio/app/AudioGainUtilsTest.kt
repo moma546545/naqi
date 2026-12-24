@@ -38,4 +38,23 @@ class AudioGainUtilsTest {
             tmp.deleteRecursively()
         }
     }
+
+    @Test
+    fun wav24BitRoundTripsThroughHeaderAndRmsMeasurement() {
+        val wav24 = java.io.File.createTempFile("naqi_24b_", ".wav")
+        try {
+            val sr = 16000
+            val samples = FloatArray(sr * 2) { 0.5f }
+            com.naqistudio.app.core.audio.WavWriter(wav24, sr, 2, com.naqistudio.app.core.audio.WavWriter.Format.PCM_24).use {
+                it.writeSamples(samples)
+            }
+            val hdr = AudioGainUtils.readWavHeader(wav24)
+            assertEquals(24, hdr.bitsPerSample)
+            assertEquals(1, hdr.audioFormat)
+            val (_, peak) = AudioGainUtils.measureWavRmsAndPeak(wav24)
+            assertEquals(0.5f, peak, 1e-3f)
+        } finally {
+            wav24.delete()
+        }
+    }
 }

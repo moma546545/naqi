@@ -95,6 +95,20 @@ object AudioGainUtils {
                         sumSq += s.toDouble() * s.toDouble()
                     }
                     count += floats
+                } else if (header.bitsPerSample == 24) {
+                    val samples24 = read / 3
+                    var off = 0
+                    repeat(samples24) {
+                        val b0 = buffer[off].toInt() and 0xFF
+                        val b1 = buffer[off + 1].toInt() and 0xFF
+                        val b2 = buffer[off + 2].toInt()
+                        val s = ((b2 shl 16) or (b1 shl 8) or b0) / 8388608.0f
+                        val a = abs(s)
+                        if (a > peak) peak = a
+                        sumSq += s.toDouble() * s.toDouble()
+                        off += 3
+                    }
+                    count += samples24
                 } else {
                     val shorts = read / 2
                     repeat(shorts) {

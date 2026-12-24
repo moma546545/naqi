@@ -12,19 +12,27 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.naqistudio.app.R
 
-// Anodized Mastering Desk — warm matte carbon, bone ink, vermilion signal, brass stem.
-// Zero dark-navy, zero neon cyan, zero purple gradients.
-val DeskObsidian = Color(0xFF0E0D0C)
-val ConsoleBay = Color(0xFF171614)
-val ConsoleWell = Color(0xFF12110F)
-val ConsoleElevated = Color(0xFF1F1D1A)
-val HairlineRule = Color(0xFF2B2925)
-val InkBone = Color(0xFFF2EFE9)
-val InkPewter = Color(0xFF938D83)
-val SignalVermilion = Color(0xFFE84A2F)
-val SignalVermilionDim = Color(0xFF2E1813)
-val StemBrass = Color(0xFFD4A24C)
-val StemSage = Color(0xFF9CC0B1)
+// Naqi Studio v2 — Moises usability × Apple Music ambient dark depth.
+val StageBlack = Color(0xFF060709)
+val GlassSheet = Color(0xFF17191E)
+val GlassSurface = Color(0xFF14161C)
+val GlassSoft = Color(0x14FFFFFF)       // 8% white frost
+val GlassStroke = Color(0x17FFFFFF)     // 9% white hairline
+val InkPrimary = Color(0xFFF8FAFC)
+val InkMuted = Color(0xFF94A3B8)
+val InkSubtle = Color(0xFF64748B)
+
+// Ambient radial glows (Apple Music depth, soft & atmospheric)
+val GlowTeal = Color(0xFF0E6C86)
+val GlowMint = Color(0xFF147D6A)
+val GlowOcean = Color(0xFF125CA8)
+
+// Musical stem coding (clean, unmistakable Moises separation)
+val StemVocals = Color(0xFF34D399)
+val StemMusic = Color(0xFF38BDF8)
+val StemDrums = Color(0xFFFBBF24)
+val StemBass = Color(0xFFFB7185)
+val GapCrimson = Color(0xFFFF453A)
 
 val IbmPlexArabic = FontFamily(
     Font(R.font.ibm_plex_sans_arabic_regular, FontWeight.Normal),
@@ -44,83 +52,82 @@ val MonoReadoutStyle = TextStyle(
     fontSize = 11.sp,
     lineHeight = 14.sp,
     fontFeatureSettings = "tnum",
-    color = InkPewter
+    color = InkMuted
 )
 
 val MonoReadoutBrightStyle = MonoReadoutStyle.copy(
     fontSize = 12.sp,
-    color = InkBone
+    color = InkPrimary
 )
 
-private val MasteringDeskColors = darkColorScheme(
-    primary = SignalVermilion,
-    onPrimary = InkBone,
-    primaryContainer = SignalVermilionDim,
-    onPrimaryContainer = SignalVermilion,
-    secondary = StemBrass,
-    onSecondary = DeskObsidian,
-    background = DeskObsidian,
-    onBackground = InkBone,
-    surface = ConsoleBay,
-    onSurface = InkBone,
-    surfaceVariant = ConsoleElevated,
-    onSurfaceVariant = InkPewter,
-    outline = HairlineRule,
-    error = SignalVermilion
+private val NaqiDarkColors = darkColorScheme(
+    primary = InkPrimary,
+    onPrimary = StageBlack,
+    primaryContainer = GlassSheet,
+    onPrimaryContainer = InkPrimary,
+    secondary = StemMusic,
+    onSecondary = StageBlack,
+    background = StageBlack,
+    onBackground = InkPrimary,
+    surface = GlassSheet,
+    onSurface = InkPrimary,
+    surfaceVariant = GlassSurface,
+    onSurfaceVariant = InkMuted,
+    outline = GlassStroke,
+    error = GapCrimson
 )
 
-private val MasteringDeskTypography = Typography(
+private val NaqiTypography = Typography(
     headlineSmall = TextStyle(
         fontFamily = IbmPlexArabic,
-        fontSize = 22.sp,
+        fontSize = 24.sp,
         fontWeight = FontWeight.Bold,
-        lineHeight = 29.sp,
-        color = InkBone
+        lineHeight = 31.sp,
+        color = InkPrimary
     ),
     titleMedium = TextStyle(
         fontFamily = IbmPlexArabic,
         fontSize = 15.sp,
         fontWeight = FontWeight.SemiBold,
         lineHeight = 21.sp,
-        color = InkBone
+        color = InkPrimary
     ),
     bodyMedium = TextStyle(
         fontFamily = IbmPlexArabic,
         fontSize = 14.sp,
         fontWeight = FontWeight.Normal,
         lineHeight = 20.sp,
-        color = InkBone
+        color = InkPrimary
     ),
     bodySmall = TextStyle(
         fontFamily = IbmPlexArabic,
         fontSize = 12.sp,
         fontWeight = FontWeight.Normal,
         lineHeight = 17.sp,
-        color = InkPewter
+        color = InkMuted
     ),
     labelMedium = TextStyle(
         fontFamily = IbmPlexArabic,
         fontSize = 12.sp,
         fontWeight = FontWeight.Medium,
         lineHeight = 16.sp,
-        color = InkBone
+        color = InkPrimary
     ),
     labelSmall = TextStyle(
         fontFamily = JetBrainsMono,
         fontSize = 10.sp,
         fontWeight = FontWeight.Medium,
         lineHeight = 13.sp,
-        letterSpacing = 0.6.sp,
         fontFeatureSettings = "tnum",
-        color = InkPewter
+        color = InkMuted
     )
 )
 
 @Composable
 fun NaqiStudioTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = MasteringDeskColors,
-        typography = MasteringDeskTypography,
+        colorScheme = NaqiDarkColors,
+        typography = NaqiTypography,
         content = content
     )
 }
