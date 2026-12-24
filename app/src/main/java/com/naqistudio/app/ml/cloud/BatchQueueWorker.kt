@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.UUID
 
@@ -419,24 +420,31 @@ class BatchQueueWorker(
                 } ?: error(if (isEn) "Could not read file." else "تعذّر قراءة الملف.")
             }
             val copiedMb = copied.length() / 1048576.0
-            val compressLossy = !wantsLossless && alreadyCompact && copiedMb > 7.5 && ext != "opus" && ext != "ogg"
-            val compressLossless = !wantsLossless && !alreadyCompact && copiedMb > 14.0
+            // Upload MP3/M4A/AAC/OGG/OPUS directly unless truly huge (>25 MB): re-encoding a normal 8-15 MB song on phone CPU is far slower than uploading it!
+            val compressLossy = !wantsLossless && alreadyCompact && copiedMb > 25.0 && ext != "opus" && ext != "ogg"
+            val compressLossless = !wantsLossless && !alreadyCompact && copiedMb > 30.0
             if (compressLossy || compressLossless) {
-                val targetBr = if (compressLossy) 160_000 else 224_000
-                onProgress(CloudProgressUpdate(0.03f, 0, if (isEn) "Compressing for fast upload (${"%.0f".format(copiedMb)} MB)…" else "ضغط ذكي للرفع السريع (${"%.0f".format(copiedMb)} MB)…"))
+                val targetBr = if (compressLossy) 160_000 else 192_000
+                val tmpWav = File(workDir, "_up_tmp.wav")
+                val outM4a = File(workDir, "_upload_fast.m4a")
+                onProgress(CloudProgressUpdate(0.03f, 0, if (isEn) "Compressing (${"%.0f".format(copiedMb)} MB)…" else "ضغط سريع (${"%.0f".format(copiedMb)} MB)…"))
                 val fastM4a = runCatching {
-                    val tmpWav = File(workDir, "_up_tmp.wav")
-                    MediaDecoder.decodeToPcm16WavDirect(applicationContext, Uri.fromFile(copied), tmpWav)
-                    val outM4a = File(workDir, "_upload_fast.m4a")
-                    AacM4aExporter.exportFromWav(tmpWav, outM4a, bitrateBps = targetBr)
-                    tmpWav.delete()
-                    outM4a
+                    withTimeoutOrNull(25_000L) {
+                        MediaDecoder.decodeToPcm16WavDirect(applicationContext, Uri.fromFile(copied), tmpWav) { p ->
+                            onProgress(CloudProgressUpdate(0.03f + p * 0.01f, 0, if (isEn) "Preparing (${(p * 100).toInt()}%)…" else "تجهيز (${(p * 100).toInt()}%)…"))
+                        }
+                        AacM4aExporter.exportFromWav(tmpWav, outM4a, bitrateBps = targetBr) { p ->
+                            onProgress(CloudProgressUpdate(0.04f + p * 0.01f, 0, if (isEn) "Compressing (${(p * 100).toInt()}%)…" else "ضغط (${(p * 100).toInt()}%)…"))
+                        }
+                        outM4a
+                    }
                 }.getOrNull()
-                if (fastM4a != null && fastM4a.exists() && fastM4a.length() < (copied.length() * 0.85).toLong()) {
+                tmpWav.delete()
+                if (fastM4a != null && fastM4a.exists() && fastM4a.length() < (copied.length() * 0.80).toLong()) {
                     copied.delete()
                     return Triple(fastM4a, "$stem.m4a", fastM4a)
                 }
-                fastM4a?.delete()
+                outM4a.delete()
             }
             return Triple(copied, "$stem.$ext", copied)
         }
@@ -451,10 +459,16 @@ class BatchQueueWorker(
         ) { p ->
             onProgress(CloudProgressUpdate(0.01f + p * 0.02f, 0, if (isEn) "Preparing audio: ${(p * 100).toInt()}%" else "تجهيز الصوت: ${(p * 100).toInt()}%"))
         }
-        if (!wantsLossless && decoded.totalFrames > 0L) {
-            onProgress(CloudProgressUpdate(0.035f, 0, if (isEn) "Compressing for fast upload…" else "ضغط ذكي للرفع السريع…"))
+        if (!wantsLossless && decoded.totalFrames > 0L && targetWav.length() > 25L * 1048576L) {
+            onProgress(CloudProgressUpdate(0.035f, 0, if (isEn) "Compressing for fast upload…" else "ضغط سريع للرفع…"))
             val outM4a = File(workDir, "_upload_fast.m4a")
-            val ok = runCatching { AacM4aExporter.exportFromWav(targetWav, outM4a, bitrateBps = 192_000) }.isSuccess
+            val ok = runCatching {
+                withTimeoutOrNull(25_000L) {
+                    AacM4aExporter.exportFromWav(targetWav, outM4a, bitrateBps = 192_000) { p ->
+                        onProgress(CloudProgressUpdate(0.035f + p * 0.015f, 0, if (isEn) "Compressing (${(p * 100).toInt()}%)…" else "ضغط (${(p * 100).toInt()}%)…"))
+                    }
+                } != null
+            }.getOrDefault(false)
             if (ok && outM4a.exists() && outM4a.length() < targetWav.length()) {
                 if (!keepOrigWav) targetWav.delete()
                 return Triple(outM4a, "$stem.m4a", outM4a)

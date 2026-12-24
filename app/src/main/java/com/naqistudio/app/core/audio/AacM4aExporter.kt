@@ -5,9 +5,11 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.RandomAccessFile
+import kotlin.coroutines.coroutineContext
 
 /**
  * Encodes a PCM_16 WAV file into M4A (AAC-LC) using Android's native
@@ -44,8 +46,10 @@ object AacM4aExporter {
         val muxer = MediaMuxer(outM4aFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         var muxerStarted = false
         var trackIndex = -1
-        var scratch = ByteArray(16 * 1024)
+        var scratch = ByteArray(64 * 1024)
         var lastProgressMs = 0L
+        var lastOutputMs = System.currentTimeMillis()
+        var eosSentAtMs = 0L
 
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -61,34 +65,50 @@ object AacM4aExporter {
                 val bytesPerFrame = header.bytesPerFrame
 
                 while (!sawOutputEos) {
+                    coroutineContext.ensureActive()
+                    val loopNow = System.currentTimeMillis()
+                    if (sawInputEos && eosSentAtMs > 0L && loopNow - eosSentAtMs > 4_000L && loopNow - lastOutputMs > 2_500L) {
+                        // Guard against MediaTek AAC encoders that swallow EOS and spin forever.
+                        break
+                    }
                     if (!sawInputEos) {
                         val inIdx = codec.dequeueInputBuffer(TIMEOUT_US)
                         if (inIdx >= 0) {
                             val inBuf = codec.getInputBuffer(inIdx) ?: continue
                             inBuf.clear()
-                            if (remaining <= 0L) {
+                            if (remaining < bytesPerFrame.toLong()) {
                                 val ptsUs = (totalFramesFed * 1_000_000L) / header.sampleRateHz
                                 codec.queueInputBuffer(
                                     inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM
                                 )
                                 sawInputEos = true
+                                eosSentAtMs = System.currentTimeMillis()
                             } else {
                                 val maxRead = minOf(inBuf.remaining().toLong(), remaining).toInt()
                                 val aligned = (maxRead / bytesPerFrame) * bytesPerFrame
-                                if (scratch.size < aligned) scratch = ByteArray(aligned)
-                                val read = raf.read(scratch, 0, aligned)
-                                if (read <= 0) {
+                                if (aligned <= 0) {
                                     remaining = 0L
                                 } else {
-                                    inBuf.put(scratch, 0, read)
-                                    val ptsUs = (totalFramesFed * 1_000_000L) / header.sampleRateHz
-                                    codec.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
-                                    remaining -= read.toLong()
-                                    totalFramesFed += (read / bytesPerFrame).toLong()
-                                    val now = System.currentTimeMillis()
-                                    if (header.totalFrames > 0L && now - lastProgressMs >= 150L) {
-                                        lastProgressMs = now
-                                        onProgress((totalFramesFed.toFloat() / header.totalFrames).coerceIn(0f, 1f))
+                                    if (scratch.size < aligned) scratch = ByteArray(aligned)
+                                    val read = raf.read(scratch, 0, aligned)
+                                    if (read <= 0) {
+                                        remaining = 0L
+                                    } else {
+                                        val alignedRead = (read / bytesPerFrame) * bytesPerFrame
+                                        if (alignedRead <= 0) {
+                                            remaining = 0L
+                                        } else {
+                                            inBuf.put(scratch, 0, alignedRead)
+                                            val ptsUs = (totalFramesFed * 1_000_000L) / header.sampleRateHz
+                                            codec.queueInputBuffer(inIdx, 0, alignedRead, ptsUs, 0)
+                                            remaining -= alignedRead.toLong()
+                                            totalFramesFed += (alignedRead / bytesPerFrame).toLong()
+                                            val now = System.currentTimeMillis()
+                                            if (header.totalFrames > 0L && now - lastProgressMs >= 150L) {
+                                                lastProgressMs = now
+                                                onProgress((totalFramesFed.toFloat() / header.totalFrames).coerceIn(0f, 1f))
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -97,6 +117,7 @@ object AacM4aExporter {
 
                     var outIdx = codec.dequeueOutputBuffer(bufferInfo, if (sawInputEos) TIMEOUT_US else 1_000L)
                     while (outIdx != MediaCodec.INFO_TRY_AGAIN_LATER) {
+                        lastOutputMs = System.currentTimeMillis()
                         when {
                             outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                                 check(!muxerStarted) { "Output format changed twice" }

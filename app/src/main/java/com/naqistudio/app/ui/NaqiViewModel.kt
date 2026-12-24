@@ -738,27 +738,33 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 } ?: error(if (isEn) "Could not read file." else "تعذّر قراءة الملف.")
             }
             val copiedMb = copied.length() / 1048576.0
-            val shouldCompressLossy = !wantsLossless && alreadyCompact && copiedMb > 7.5 && ext != "opus" && ext != "ogg"
-            val shouldCompressBigLossless = !wantsLossless && !alreadyCompact && copiedMb > 14.0
+            // Upload MP3/M4A/AAC/OGG/OPUS directly unless truly huge (>25 MB): re-encoding on phone CPU is slower than uploading!
+            val shouldCompressLossy = !wantsLossless && alreadyCompact && copiedMb > 25.0 && ext != "opus" && ext != "ogg"
+            val shouldCompressBigLossless = !wantsLossless && !alreadyCompact && copiedMb > 30.0
             if (shouldCompressBigLossless || shouldCompressLossy) {
-                val targetBitrate = if (shouldCompressLossy) 160_000 else 224_000
-                // Compress big WAV/FLAC or 320k MP3 (>7.5 MB) to transparent AAC (~4.5-6 MB) for much faster upload.
-                onProgress(CloudProgressUpdate(0.03f, 0, if (isEn) "Compressing for fast upload (${"%.0f".format(copiedMb)} MB)…" else "ضغط ذكي للرفع السريع (${"%.0f".format(copiedMb)} MB)…"))
+                val targetBitrate = if (shouldCompressLossy) 160_000 else 192_000
+                val tmpWav = File(workDir, "_up_tmp.wav")
+                val outM4a = File(workDir, "_upload_fast.m4a")
+                onProgress(CloudProgressUpdate(0.03f, 0, if (isEn) "Compressing (${"%.0f".format(copiedMb)} MB)…" else "ضغط سريع (${"%.0f".format(copiedMb)} MB)…"))
                 val fastM4a = runCatching {
-                    val tmpWav = File(workDir, "_up_tmp.wav")
-                    MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.fromFile(copied), tmpWav)
-                    val outM4a = File(workDir, "_upload_fast.m4a")
-                    AacM4aExporter.exportFromWav(tmpWav, outM4a, bitrateBps = targetBitrate)
-                    tmpWav.delete()
-                    outM4a
+                    kotlinx.coroutines.withTimeoutOrNull(25_000L) {
+                        MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.fromFile(copied), tmpWav) { p ->
+                            onProgress(CloudProgressUpdate(0.03f + p * 0.01f, 0, if (isEn) "Preparing (${(p * 100).toInt()}%)…" else "تجهيز (${(p * 100).toInt()}%)…"))
+                        }
+                        AacM4aExporter.exportFromWav(tmpWav, outM4a, bitrateBps = targetBitrate) { p ->
+                            onProgress(CloudProgressUpdate(0.04f + p * 0.01f, 0, if (isEn) "Compressing (${(p * 100).toInt()}%)…" else "ضغط (${(p * 100).toInt()}%)…"))
+                        }
+                        outM4a
+                    }
                 }.getOrNull()
-                if (fastM4a != null && fastM4a.exists() && fastM4a.length() < (copied.length() * 0.85).toLong()) {
+                tmpWav.delete()
+                if (fastM4a != null && fastM4a.exists() && fastM4a.length() < (copied.length() * 0.80).toLong()) {
                     copied.delete()
                     uploadFile = fastM4a
                     tempCopiedUpload = fastM4a
                     uploadFilename = "${safeStem(media.displayName)}.m4a"
                 } else {
-                    fastM4a?.delete()
+                    outM4a.delete()
                     uploadFile = copied
                     tempCopiedUpload = copied
                     uploadFilename = "${safeStem(media.displayName)}.$ext"
@@ -779,12 +785,16 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             ) { p ->
                 onProgress(CloudProgressUpdate(0.01f + p * 0.02f, 0, if (isEn) "Preparing audio: ${(p * 100).toInt()}%" else "تجهيز الصوت: ${(p * 100).toInt()}%"))
             }
-            if (!wantsLossless && decodedInfo.totalFrames > 0L) {
-                onProgress(CloudProgressUpdate(0.035f, 0, if (isEn) "Compressing for fast upload…" else "ضغط ذكي للرفع السريع…"))
+            if (!wantsLossless && decodedInfo.totalFrames > 0L && origWav.length() > 25L * 1048576L) {
+                onProgress(CloudProgressUpdate(0.035f, 0, if (isEn) "Compressing for fast upload…" else "ضغط سريع للرفع…"))
                 val outM4a = File(workDir, "_upload_fast.m4a")
                 val ok = runCatching {
-                    AacM4aExporter.exportFromWav(origWav, outM4a, bitrateBps = 256_000)
-                }.isSuccess
+                    kotlinx.coroutines.withTimeoutOrNull(25_000L) {
+                        AacM4aExporter.exportFromWav(origWav, outM4a, bitrateBps = 192_000) { p ->
+                            onProgress(CloudProgressUpdate(0.035f + p * 0.015f, 0, if (isEn) "Compressing (${(p * 100).toInt()}%)…" else "ضغط (${(p * 100).toInt()}%)…"))
+                        }
+                    } != null
+                }.getOrDefault(false)
                 if (ok && outM4a.exists() && outM4a.length() < origWav.length()) {
                     uploadFile = outM4a
                     tempCopiedUpload = outM4a
@@ -1481,19 +1491,27 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             val tStart = System.currentTimeMillis()
             runCatching {
                 val extLower = vocSrc.extension.lowercase()
-                val needsCompress = vocSrc.length() > 3 * 1048576L || extLower == "wav" || extLower == "flac"
+                val needsCompress = vocSrc.length() > 12L * 1048576L && (extLower == "wav" || extLower == "flac")
                 val uploadFile = if (needsCompress) {
-                    val tmpWav = if (extLower == "wav") vocSrc else File(appContext.cacheDir, "_tr_voc.wav").also {
-                        MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.fromFile(vocSrc), it)
-                    }
+                    val tmpWav = if (extLower == "wav") vocSrc else File(appContext.cacheDir, "_tr_voc.wav")
                     val tmpM4a = File(appContext.cacheDir, "_tr_voc.m4a")
-                    val hdr = runCatching { AudioGainUtils.readWavHeader(tmpWav) }.getOrNull()
-                    if (hdr != null && hdr.audioFormat == 1 && hdr.bitsPerSample == 16) {
-                        AacM4aExporter.exportFromWav(tmpWav, tmpM4a, bitrateBps = 64_000)
-                        if (tmpWav !== vocSrc) tmpWav.delete()
-                        if (tmpM4a.exists() && tmpM4a.length() in 1L until vocSrc.length()) tmpM4a else { tmpM4a.delete(); vocSrc }
+                    val compressed = runCatching {
+                        kotlinx.coroutines.withTimeoutOrNull(20_000L) {
+                            if (extLower != "wav") {
+                                MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.fromFile(vocSrc), tmpWav)
+                            }
+                            val hdr = runCatching { AudioGainUtils.readWavHeader(tmpWav) }.getOrNull()
+                            if (hdr != null && hdr.audioFormat == 1 && hdr.bitsPerSample == 16) {
+                                AacM4aExporter.exportFromWav(tmpWav, tmpM4a, bitrateBps = 64_000)
+                                tmpM4a
+                            } else null
+                        }
+                    }.getOrNull()
+                    if (tmpWav !== vocSrc) tmpWav.delete()
+                    if (compressed != null && compressed.exists() && compressed.length() in 1L until vocSrc.length()) {
+                        compressed
                     } else {
-                        if (tmpWav !== vocSrc) tmpWav.delete()
+                        tmpM4a.delete()
                         vocSrc
                     }
                 } else {
