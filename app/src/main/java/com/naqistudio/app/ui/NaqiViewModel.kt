@@ -236,7 +236,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                             uriString = qi.uriString,
                             displayName = qi.displayName,
                             status = when (qi.status) {
-                                QueueItemStatus.QUEUED -> BatchStatus.QUEUED
+                                QueueItemStatus.QUEUED -> BatchStatus.PENDING
                                 QueueItemStatus.RUNNING -> BatchStatus.RUNNING
                                 QueueItemStatus.DONE -> BatchStatus.DONE
                                 QueueItemStatus.FAILED -> BatchStatus.FAILED
