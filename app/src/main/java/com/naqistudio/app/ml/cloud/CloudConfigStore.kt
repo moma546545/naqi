@@ -15,39 +15,49 @@ import javax.crypto.spec.GCMParameterSpec
 data class CloudModelOption(
     val id: String,
     val label: String,
-    val description: String
-)
+    val description: String,
+    val descriptionEn: String = description
+) {
+    fun displayDescription(isEn: Boolean): String = if (isEn) descriptionEn else description
+}
 
-enum class CloudPreset(val id: String, val label: String, val hint: String) {
-    STANDARD("standard", "عادي", "اختيار الموديل يدوياً"),
-    ACAPELLA("acapella", "أكابيلا", "Mel-RoFormer + إزالة الصدى"),
-    KARAOKE("karaoke", "كاريوكي برو", "عزل المطرب وحفظ الكورال الخلفي"),
-    ENSEMBLE("ensemble", "أعلى جودة عالمياً", "BS+Mel بالتوازي على T4×2"),
-    PODCAST("podcast", "بودكاست", "عزل + إزالة صدى + كشف سكاتات"),
-    STEMS4("stems4", "4 مسارات", "صوت • طبول • باص • أخرى"),
-    STEMS6("stems6", "6 مسارات", "صوت • طبول • باص • جيتار • بيانو • أخرى");
+enum class CloudPreset(val id: String, val label: String, val hint: String, val labelEn: String, val hintEn: String) {
+    STANDARD("standard", "عادي", "اختيار الموديل يدوياً", "Standard", "Pick model manually"),
+    ACAPELLA("acapella", "أكابيلا", "Mel-RoFormer + إزالة الصدى", "Acapella", "Mel-RoFormer + De-Reverb"),
+    KARAOKE("karaoke", "كاريوكي برو", "عزل المطرب وحفظ الكورال الخلفي", "Karaoke Pro", "Remove lead, keep backing"),
+    ENSEMBLE("ensemble", "أعلى جودة عالمياً", "BS+Mel بالتوازي على T4×2", "Ensemble HD", "BS + Mel in parallel on 2× GPU"),
+    PODCAST("podcast", "بودكاست", "عزل + إزالة صدى + كشف سكاتات", "Podcast", "Clean voice + gap detection"),
+    STEMS4("stems4", "4 مسارات", "صوت • طبول • باص • أخرى", "4 Stems", "Vocals • Drums • Bass • Other"),
+    STEMS6("stems6", "6 مسارات", "صوت • طبول • باص • جيتار • بيانو • أخرى", "6 Stems", "Vocals • Drums • Bass • Guitar • Piano • Other");
+
+    fun displayLabel(isEn: Boolean): String = if (isEn) labelEn else label
+    fun displayHint(isEn: Boolean): String = if (isEn) hintEn else hint
 
     companion object {
         fun fromId(id: String): CloudPreset = entries.firstOrNull { it.id == id } ?: STANDARD
     }
 }
 
-enum class CloudQuality(val id: String, val label: String) {
-    FAST("fast", "سريع"),
-    BALANCED("balanced", "متوازن"),
-    QUALITY("quality", "أقصى جودة");
+enum class CloudQuality(val id: String, val label: String, val labelEn: String) {
+    FAST("fast", "سريع", "Fast"),
+    BALANCED("balanced", "متوازن", "Balanced"),
+    QUALITY("quality", "أقصى جودة", "Max");
+
+    fun displayLabel(isEn: Boolean): String = if (isEn) labelEn else label
 
     companion object {
         fun fromId(id: String): CloudQuality = entries.firstOrNull { it.id == id } ?: BALANCED
     }
 }
 
-enum class CloudOutputFormat(val id: String, val label: String, val hint: String) {
-    MP3("mp3", "MP3", "سريع ومتوافق"),
-    OGG("ogg", "OPUS", "الأسرع تحميلاً"),
-    M4A("m4a", "M4A", "AAC نقي وسريع"),
-    FLAC("flac", "FLAC", "ضخم • تحميل أبطأ"),
-    WAV("wav", "WAV", "الأضخم • خام 24-bit");
+enum class CloudOutputFormat(val id: String, val label: String, val hint: String, val hintEn: String) {
+    MP3("mp3", "MP3", "سريع ومتوافق", "Fast & universal"),
+    OGG("ogg", "OPUS", "الأسرع تحميلاً", "Fastest download"),
+    M4A("m4a", "M4A", "AAC نقي وسريع", "Clean AAC"),
+    FLAC("flac", "FLAC", "ضخم • تحميل أبطأ", "Lossless • larger"),
+    WAV("wav", "WAV", "الأضخم • خام 24-bit", "Raw 24-bit • largest");
+
+    fun displayHint(isEn: Boolean): String = if (isEn) hintEn else hint
 
     companion object {
         fun fromId(id: String): CloudOutputFormat = entries.firstOrNull { it.id == id } ?: MP3
@@ -55,9 +65,11 @@ enum class CloudOutputFormat(val id: String, val label: String, val hint: String
 }
 
 enum class CloudKeepMode(val id: String, val label: String, val labelEn: String, val hint: String) {
-    BOTH("both", "الصوت + الموسيقى", "Both", "كامل"),
+    BOTH("both", "الاثنين", "Both", "كامل"),
     VOCALS("vocals", "الصوت فقط", "Vocals Only", "أسرع 50%"),
     INSTRUMENTAL("instrumental", "الموسيقى فقط", "Music Only", "أسرع 50%");
+
+    fun displayLabel(isEn: Boolean): String = if (isEn) labelEn else label
 
     companion object {
         fun fromId(id: String): CloudKeepMode = entries.firstOrNull { it.id == id } ?: BOTH
@@ -95,11 +107,11 @@ data class CloudConfig(
         private val qrJson = Json { ignoreUnknownKeys = true }
 
         val supportedModels: List<CloudModelOption> = listOf(
-            CloudModelOption("mdx23c_instvoc_hq", "MDX23C HQ", "الأسرع ~20ث"),
-            CloudModelOption("mel_band_roformer", "Mel-RoFormer", "نقاء عالٍ ~50ث"),
-            CloudModelOption("bs_roformer_317", "BS-RoFormer", "أعلى SDR ~70ث"),
-            CloudModelOption("karaoke_becruily", "Karaoke Pro", "عزل المطرب عن الكورال"),
-            CloudModelOption("inst_hq_5", "Inst_HQ_5", "سريع للكاريوكي")
+            CloudModelOption("mdx23c_instvoc_hq", "MDX23C HQ", "الأسرع ~20ث", "Fastest ~20s"),
+            CloudModelOption("mel_band_roformer", "Mel-RoFormer", "نقاء عالٍ ~50ث", "Cleanest vocals ~50s"),
+            CloudModelOption("bs_roformer_317", "BS-RoFormer", "أعلى SDR ~70ث", "Highest SDR ~70s"),
+            CloudModelOption("karaoke_becruily", "Karaoke Pro", "عزل المطرب عن الكورال", "Lead / backing split"),
+            CloudModelOption("inst_hq_5", "Inst_HQ_5", "سريع للكاريوكي", "Fast karaoke")
         )
 
         fun normalizeServerUrl(raw: String): String = raw.trim().trimEnd('/')

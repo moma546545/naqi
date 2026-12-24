@@ -101,6 +101,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     var cloudConfig by mutableStateOf(cloudConfigStore.load())
         private set
     var appSettings by mutableStateOf(appSettingsStore.load())
+    private val isEn: Boolean get() = appSettings.isEnglish
         private set
     var cloudTestMessage by mutableStateOf<String?>(null)
         private set
@@ -112,6 +113,9 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var availableUpdate by mutableStateOf<AppReleaseInfo?>(null)
         private set
+    var dismissedUpdateTag by mutableStateOf<String?>(null)
+        private set
+    private var lastUpdateCheckMs: Long = 0L
     var isCheckingUpdate by mutableStateOf(false)
         private set
     var isDownloadingUpdate by mutableStateOf(false)
@@ -220,6 +224,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     private var lastObservedBatchActive = false
 
     init {
+        CloudSeparatorClient.useEnglish = appSettings.isEnglish
         refreshProjectsAndStorage()
         checkForAppUpdate(silent = true)
         observeBackgroundQueue()
@@ -256,7 +261,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     val label = if (snap.isBatch) {
                         "${snap.doneCount + 1}/$total — ${curItem.displayName} • ${curItem.statusText}"
                     } else {
-                        curItem.statusText.ifBlank { "جاري الفصل في الخلفية…" }
+                        curItem.statusText.ifBlank { if (isEn) "Separating in background…" else "جاري الفصل في الخلفية…" }
                     }
                     separationState = SeparationUiState(
                         isRunning = true,
@@ -267,7 +272,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                         statusText = label
                     )
                 } else if (lastObservedBatchActive && lastObservedBatchId == snap.batchId) {
-                    val msg = snap.summaryText ?: "اكتملت المهمة"
+                    val msg = snap.summaryText ?: if (isEn) "Job complete" else "اكتملت المهمة"
                     separationState = SeparationUiState(isRunning = false, progress = 1f, statusText = msg)
                     snackbarMessage = msg
                     refreshProjectsAndStorage()
@@ -286,28 +291,44 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun checkForAppUpdateIfNeeded(minIntervalMs: Long = 5 * 60_000L) {
+        val now = System.currentTimeMillis()
+        if (now - lastUpdateCheckMs < minIntervalMs) return
+        checkForAppUpdate(silent = true)
+    }
+
+    fun dismissUpdatePrompt() {
+        dismissedUpdateTag = availableUpdate?.tagName
+    }
+
     fun checkForAppUpdate(silent: Boolean = false) {
         if (isCheckingUpdate || isDownloadingUpdate) return
         isCheckingUpdate = true
-        if (!silent) updateStatusText = "جاري فحص التحديثات…"
+        lastUpdateCheckMs = System.currentTimeMillis()
+        if (!silent) updateStatusText = if (isEn) "Checking for updates…" else "جاري فحص التحديثات…"
         viewModelScope.launch {
             runCatching {
                 AppUpdater.checkLatestRelease(
                     repo = BuildConfig.GITHUB_REPO,
                     currentVersionName = BuildConfig.VERSION_NAME,
-                    currentBuildNumber = BuildConfig.CI_BUILD_NUMBER
+                    currentBuildNumber = BuildConfig.CI_BUILD_NUMBER,
+                    isEn = isEn
                 )
             }.onSuccess { rel ->
+                val prevTag = availableUpdate?.tagName
                 availableUpdate = rel
+                if (rel != null && (!silent || rel.tagName != prevTag)) {
+                    dismissedUpdateTag = null
+                }
                 updateStatusText = when {
-                    rel != null -> "تحديث جديد متاح: ${rel.tagName}"
-                    !silent -> "أنت على أحدث نسخة (${BuildConfig.VERSION_NAME})"
+                    rel != null -> if (isEn) "Update available: ${rel.tagName}" else "تحديث جديد متاح: ${rel.tagName}"
+                    !silent -> if (isEn) "You're up to date (${BuildConfig.VERSION_NAME})" else "أنت على أحدث نسخة (${BuildConfig.VERSION_NAME})"
                     else -> null
                 }
-                if (rel != null && !silent) snackbarMessage = "تحديث جديد متاح: ${rel.tagName}"
+                if (rel != null && !silent) snackbarMessage = if (isEn) "Update available: ${rel.tagName}" else "تحديث جديد متاح: ${rel.tagName}"
             }.onFailure { err ->
                 if (!silent) {
-                    val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "تعذّر فحص التحديثات"
+                    val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: if (isEn) "Could not check for updates" else "تعذّر فحص التحديثات"
                     updateStatusText = msg
                     snackbarMessage = msg
                 }
@@ -320,28 +341,28 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val rel = availableUpdate ?: return
         if (isDownloadingUpdate) return
         if (!AppUpdater.canInstallPackages(appContext)) {
-            updateStatusText = "فعّل السماح بتثبيت التطبيقات من نقي ستوديو ثم اضغط تحديث الآن"
+            updateStatusText = if (isEn) "Allow app installs from Naqi Studio, then tap Update now" else "فعّل السماح بتثبيت التطبيقات من نقي ستوديو ثم اضغط تحديث الآن"
             snackbarMessage = updateStatusText
             AppUpdater.openInstallPermissionSettings(appContext)
             return
         }
         isDownloadingUpdate = true
         updateDownloadProgress = 0f
-        updateStatusText = "جاري تنزيل التحديث…"
+        updateStatusText = if (isEn) "Downloading update…" else "جاري تنزيل التحديث…"
         viewModelScope.launch {
             runCatching {
-                AppUpdater.downloadApk(appContext, rel) { p ->
+                AppUpdater.downloadApk(appContext, rel, isEn = isEn) { p ->
                     mainHandler.post { updateDownloadProgress = p }
                 }
             }.onSuccess { apk ->
-                updateStatusText = "اضغط تثبيت لإكمال التحديث"
+                updateStatusText = if (isEn) "Tap Install to finish updating" else "اضغط تثبيت لإكمال التحديث"
                 runCatching { AppUpdater.launchApkInstaller(appContext, apk) }
                     .onFailure { err ->
-                        updateStatusText = "تعذّر فتح المثبت: ${err.localizedMessage}"
+                        updateStatusText = if (isEn) "Could not open installer: ${err.localizedMessage}" else "تعذّر فتح المثبت: ${err.localizedMessage}"
                         snackbarMessage = updateStatusText
                     }
             }.onFailure { err ->
-                updateStatusText = "فشل التنزيل: ${err.localizedMessage}"
+                updateStatusText = if (isEn) "Download failed: ${err.localizedMessage}" else "فشل التنزيل: ${err.localizedMessage}"
                 snackbarMessage = updateStatusText
             }
             isDownloadingUpdate = false
@@ -378,18 +399,19 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
 
     fun updateAppSettings(settings: AppSettings) {
         appSettings = settings
+        CloudSeparatorClient.useEnglish = settings.isEnglish
         appSettingsStore.save(settings)
     }
 
     fun onQrScanned(raw: String) {
         val pair = CloudConfig.parseQrPayload(raw)
         if (pair == null) {
-            cloudTestMessage = "الـ QR غير صالح — امسح الكود من Kaggle"
+            cloudTestMessage = if (isEn) "Invalid QR — scan the code from Kaggle" else "الـ QR غير صالح — امسح الكود من Kaggle"
             snackbarMessage = cloudTestMessage
         } else {
             val updated = cloudConfig.copy(serverUrl = pair.first, apiToken = pair.second)
             updateCloudConfig(updated)
-            cloudTestMessage = "تم الربط — جاري الاختبار…"
+            cloudTestMessage = if (isEn) "Paired — testing…" else "تم الربط — جاري الاختبار…"
             testCloudHealth()
         }
     }
@@ -427,7 +449,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val freed = withContext(Dispatchers.IO) { AudioGainUtils.clearDirectoryContents(appContext.cacheDir) }
             cacheSizeBytes = 0L
-            val msg = "تم تنظيف ${AudioGainUtils.formatSizeMb(freed)}"
+            val msg = if (isEn) "Cleaned ${AudioGainUtils.formatSizeMb(freed)}" else "تم تنظيف ${AudioGainUtils.formatSizeMb(freed)}"
             cacheMessage = msg
             snackbarMessage = msg
         }
@@ -504,10 +526,10 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val cfg = cloudConfig
         activeJobStore.clear()
         BatchQueueStore.update(appContext) {
-            it.copy(isActive = false, finishedAtMs = System.currentTimeMillis(), summaryText = "تم إلغاء المهمة")
+            it.copy(isActive = false, finishedAtMs = System.currentTimeMillis(), summaryText = if (isEn) "Job cancelled" else "تم إلغاء المهمة")
         }
-        separationState = SeparationUiState(isRunning = false, statusText = "تم إلغاء المهمة")
-        snackbarMessage = "تم إلغاء المهمة"
+        separationState = SeparationUiState(isRunning = false, statusText = if (isEn) "Job cancelled" else "تم إلغاء المهمة")
+        snackbarMessage = if (isEn) "Job cancelled" else "تم إلغاء المهمة"
         val jid = activeRemote ?: active?.jobId
         if (jid != null && cfg.isConfigured) {
             viewModelScope.launch {
@@ -527,7 +549,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
 
     fun testCloudHealth() {
         isTestingHealth = true
-        cloudTestMessage = "جاري الاتصال…"
+        cloudTestMessage = if (isEn) "Connecting…" else "جاري الاتصال…"
         viewModelScope.launch {
             runCatching { CloudSeparatorClient.testHealth(cloudConfig.serverUrl) }
                 .onSuccess {
@@ -535,7 +557,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     snackbarMessage = it
                 }
                 .onFailure {
-                    cloudTestMessage = "فشل: ${it.localizedMessage}"
+                    cloudTestMessage = if (isEn) "Failed: ${it.localizedMessage}" else "فشل: ${it.localizedMessage}"
                     snackbarMessage = cloudTestMessage
                 }
             isTestingHealth = false
@@ -561,7 +583,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             progress = 0.28f,
             phaseIndex = 1,
             startedAtMs = started,
-            statusText = "استئناف «${pending.title}»…"
+            statusText = if (isEn) "Resuming \"${pending.title}\"…" else "استئناف «${pending.title}»…"
         )
         activeCloudTask = viewModelScope.launch {
             runCatching {
@@ -577,13 +599,13 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }.onSuccess { (project, elapsedMs) ->
                 activeJobStore.clear()
-                separationState = SeparationUiState(isRunning = false, progress = 1f, statusText = "تم في ${"%.1f".format(elapsedMs / 1000f)} ثانية")
-                snackbarMessage = "تم فصل «${project.title}»"
+                separationState = SeparationUiState(isRunning = false, progress = 1f, statusText = if (isEn) "Done in ${"%.1f".format(elapsedMs / 1000f)}s" else "تم في ${"%.1f".format(elapsedMs / 1000f)} ثانية")
+                snackbarMessage = if (isEn) "Separated \"${project.title}\"" else "تم فصل «${project.title}»"
                 refreshProjectsAndStorage()
                 openProjectInStudio(project)
             }.onFailure { err ->
                 activeJobStore.clear()
-                val msg = "انتهت المهمة السابقة: ${err.localizedMessage}"
+                val msg = if (isEn) "Previous job ended: ${err.localizedMessage}" else "انتهت المهمة السابقة: ${err.localizedMessage}"
                 separationState = SeparationUiState(isRunning = false, statusText = msg)
                 snackbarMessage = msg
             }
@@ -615,7 +637,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     hasVideoTrack = media.hasVideoTrack,
                     trimStartMs = if (isTrimmed) trimStartMs else 0L,
                     trimEndMs = if (isTrimmed) trimEndMs else null,
-                    statusText = "جاري تجهيز الملف…"
+                    statusText = if (isEn) "Preparing file…" else "جاري تجهيز الملف…"
                 )
             ),
             isActive = true,
@@ -630,7 +652,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             progress = 0.01f,
             phaseIndex = 0,
             startedAtMs = started,
-            statusText = "شغّال في الخلفية ($stamp)…"
+            statusText = if (isEn) "Running in background ($stamp)…" else "شغّال في الخلفية ($stamp)…"
         )
         BatchQueueWorker.enqueue(appContext)
     }
@@ -645,7 +667,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 id = UUID.randomUUID().toString().take(8),
                 uriString = item.uriString,
                 displayName = item.displayName,
-                statusText = "في الطابور…"
+                statusText = if (isEn) "Queued…" else "في الطابور…"
             )
         }
         val snap = BatchQueueSnapshot(
@@ -672,9 +694,9 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             progress = 0.01f,
             phaseIndex = 0,
             startedAtMs = started,
-            statusText = "بدأت الدفعة (${queued.size} ملفات) — تقدر تقفل التطبيق!"
+            statusText = if (isEn) "Batch started (${queued.size} files) — you can close the app" else "بدأت الدفعة (${queued.size} ملفات) — تقدر تقفل التطبيق!"
         )
-        snackbarMessage = "الدفعة شغالة في الخلفية — هيبعتلك إشعار لما تخلص"
+        snackbarMessage = if (isEn) "Running in background — you'll be notified when done" else "الدفعة شغالة في الخلفية — هيبعتلك إشعار لما تخلص"
         BatchQueueWorker.enqueue(appContext)
     }
 
@@ -708,12 +730,12 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val alreadyCompact = ext in setOf("mp3", "m4a", "aac", "ogg", "opus")
 
         if (!media.hasVideoTrack && !isTrimmed && (alreadyCompact || wantsLossless)) {
-            onProgress(CloudProgressUpdate(0.02f, 0, "تجهيز الملف للرفع السريع…"))
+            onProgress(CloudProgressUpdate(0.02f, 0, if (isEn) "Preparing file for fast upload…" else "تجهيز الملف للرفع السريع…"))
             val copied = File(workDir, "source_upload.$ext")
             withContext(Dispatchers.IO) {
                 appContext.contentResolver.openInputStream(Uri.parse(media.uriString))?.use { src ->
                     copied.outputStream().use { dst -> src.copyTo(dst, 256 * 1024) }
-                } ?: error("تعذّر قراءة الملف.")
+                } ?: error(if (isEn) "Could not read file." else "تعذّر قراءة الملف.")
             }
             val copiedMb = copied.length() / 1048576.0
             val shouldCompressLossy = !wantsLossless && alreadyCompact && copiedMb > 7.5 && ext != "opus" && ext != "ogg"
@@ -721,7 +743,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             if (shouldCompressBigLossless || shouldCompressLossy) {
                 val targetBitrate = if (shouldCompressLossy) 160_000 else 224_000
                 // Compress big WAV/FLAC or 320k MP3 (>7.5 MB) to transparent AAC (~4.5-6 MB) for much faster upload.
-                onProgress(CloudProgressUpdate(0.03f, 0, "ضغط ذكي للرفع السريع (${"%.0f".format(copiedMb)} MB)…"))
+                onProgress(CloudProgressUpdate(0.03f, 0, if (isEn) "Compressing for fast upload (${"%.0f".format(copiedMb)} MB)…" else "ضغط ذكي للرفع السريع (${"%.0f".format(copiedMb)} MB)…"))
                 val fastM4a = runCatching {
                     val tmpWav = File(workDir, "_up_tmp.wav")
                     MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.fromFile(copied), tmpWav)
@@ -755,10 +777,10 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 trimStartMs = startMs,
                 trimEndMs = endMs
             ) { p ->
-                onProgress(CloudProgressUpdate(0.01f + p * 0.02f, 0, "تجهيز الصوت: ${(p * 100).toInt()}%"))
+                onProgress(CloudProgressUpdate(0.01f + p * 0.02f, 0, if (isEn) "Preparing audio: ${(p * 100).toInt()}%" else "تجهيز الصوت: ${(p * 100).toInt()}%"))
             }
             if (!wantsLossless && decodedInfo.totalFrames > 0L) {
-                onProgress(CloudProgressUpdate(0.035f, 0, "ضغط ذكي للرفع السريع…"))
+                onProgress(CloudProgressUpdate(0.035f, 0, if (isEn) "Compressing for fast upload…" else "ضغط ذكي للرفع السريع…"))
                 val outM4a = File(workDir, "_upload_fast.m4a")
                 val ok = runCatching {
                     AacM4aExporter.exportFromWav(origWav, outM4a, bitrateBps = 256_000)
@@ -831,7 +853,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         )
 
         val tDecodeStart = System.currentTimeMillis()
-        onProgress(CloudProgressUpdate(0.92f, 3, "تجهيز المسارات للتشغيل…"))
+        onProgress(CloudProgressUpdate(0.92f, 3, if (isEn) "Preparing stems for playback…" else "تجهيز المسارات للتشغيل…"))
         var vocMp3: File? = null
         var instMp3: File? = null
         val extraWavs = linkedMapOf<String, String>()
@@ -843,7 +865,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                         appContext, vf, vocWav, workDir, "voc_tmp.f32",
                         keepRawMp3Path = File(workDir, "vocals_src.mp3"),
                         onProgress = { p ->
-                            onProgress(CloudProgressUpdate(0.92f + p * 0.06f, 3, "تجهيز الصوت: ${(p * 100).toInt()}%"))
+                            onProgress(CloudProgressUpdate(0.92f + p * 0.06f, 3, if (isEn) "Preparing audio: ${(p * 100).toInt()}%" else "تجهيز الصوت: ${(p * 100).toInt()}%"))
                         }
                     )
                 }
@@ -876,7 +898,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val detected = if (active.presetId == CloudPreset.PODCAST.id) {
-            onProgress(CloudProgressUpdate(0.985f, 3, "تحليل السكاتات تلقائياً…"))
+            onProgress(CloudProgressUpdate(0.985f, 3, if (isEn) "Detecting gaps…" else "تحليل السكاتات تلقائياً…"))
             val podcastCfg = GapDetectorConfig(mode = GapDetectionMode.SPEECH_VIDEO, minGapMs = 800L)
             gapConfig = podcastCfg
             withContext(Dispatchers.IO) {
@@ -909,7 +931,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.IO) {
             projectStore.save(project)
         }
-        onProgress(CloudProgressUpdate(0.995f, 3, "فتح الميكسر…"))
+        onProgress(CloudProgressUpdate(0.995f, 3, if (isEn) "Opening mixer…" else "فتح الميكسر…"))
 
         // Warm up peak cache asynchronously so Studio opens instantaneously!
         viewModelScope.launch(Dispatchers.IO) {
@@ -926,11 +948,11 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val totalMs = (System.currentTimeMillis() - active.startedAtMs).coerceAtLeast(1L)
         val gpuSec = res.serverGpuSeconds?.toInt() ?: (res.gpuWaitMs / 1000L).toInt()
         lastTimingSummary = buildString {
-            append("تم في ${totalMs / 1000}ث")
-            if (uploadMs > 0L) append(" • رفع ${uploadMs / 1000}ث")
-            append(" • GPU ${gpuSec}ث")
-            append(" • تحميل ${res.downloadMs / 1000}ث")
-            append(" • فك ${decodeMs / 1000}ث")
+            append(if (isEn) "Done in ${totalMs / 1000}s" else "تم في ${totalMs / 1000}ث")
+            if (uploadMs > 0L) append(if (isEn) " • up ${uploadMs / 1000}s" else " • رفع ${uploadMs / 1000}ث")
+            append(if (isEn) " • GPU ${gpuSec}s" else " • GPU ${gpuSec}ث")
+            append(if (isEn) " • dl ${res.downloadMs / 1000}s" else " • تحميل ${res.downloadMs / 1000}ث")
+            append(if (isEn) " • dec ${decodeMs / 1000}s" else " • فك ${decodeMs / 1000}ث")
         }
         return project to totalMs
     }
@@ -955,7 +977,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                         origWav.delete()
                         alignedWav.renameTo(origWav)
                     }
-                    check(origWav.exists() && origWav.length() > 44L) { "تعذّر تجهيز الصوت الأصلي" }
+                    check(origWav.exists() && origWav.length() > 44L) { if (isEn) "Could not prepare original audio" else "تعذّر تجهيز الصوت الأصلي" }
                     val latestProj = projectStore.listAll().firstOrNull { it.id == project.id } ?: project
                     projectStore.save(latestProj.copy(originalWavPath = origWav.absolutePath))
                     withContext(Dispatchers.Main) {
@@ -971,7 +993,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     withContext(Dispatchers.Main) {
                         if (activeProject?.id == project.id) {
                             isPreparingOriginal = false
-                            originalPrepError = "الأصلي غير متاح"
+                            originalPrepError = if (isEn) "Original unavailable" else "الأصلي غير متاح"
                         }
                     }
                 }
@@ -986,7 +1008,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val isTrimmed = media.durationMs > 2000L && (trimStartMs > 0L || trimEndMs < media.durationMs - 200L)
         val unique = UUID.randomUUID().toString().replace("-", "").take(6)
         val projectId = "jc_${System.currentTimeMillis().toString(36)}_$unique"
-        separationState = SeparationUiState(isRunning = true, progress = 0.2f, statusText = "جاري تجهيز الملف…")
+        separationState = SeparationUiState(isRunning = true, progress = 0.2f, statusText = if (isEn) "Preparing file…" else "جاري تجهيز الملف…")
 
         viewModelScope.launch {
             runCatching {
@@ -1000,7 +1022,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     if (isTrimmed) trimStartMs else 0L,
                     if (isTrimmed) trimEndMs else null
                 ) { p ->
-                    separationState = SeparationUiState(isRunning = true, progress = p * 0.7f, statusText = "تجهيز الصوت: ${(p * 100).toInt()}%")
+                    separationState = SeparationUiState(isRunning = true, progress = p * 0.7f, statusText = if (isEn) "Preparing audio: ${(p * 100).toInt()}%" else "تجهيز الصوت: ${(p * 100).toInt()}%")
                 }
                 withContext(Dispatchers.IO) {
                     AudioDecodeHelper.writeResampledWav(pcmFile, origWav, decoded.sampleRateHz, decoded.channels, 44100)
@@ -1044,7 +1066,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 refreshProjectsAndStorage()
                 openProjectInStudio(project)
             }.onFailure { err ->
-                val msg = "خطأ: ${err.localizedMessage}"
+                val msg = if (isEn) "Error: ${err.localizedMessage}" else "خطأ: ${err.localizedMessage}"
                 separationState = SeparationUiState(isRunning = false, statusText = msg)
                 snackbarMessage = msg
             }
@@ -1057,7 +1079,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val needsLazyDecode = (!rawVocFile.exists() && project.mp3VocalsPath?.let { File(it).exists() } == true) ||
             (!rawInstFile.exists() && project.mp3InstPath?.let { File(it).exists() } == true)
         if (needsLazyDecode) {
-            snackbarMessage = "جاري تجهيز المسار للاستوديو…"
+            snackbarMessage = if (isEn) "Preparing track for Studio…" else "جاري تجهيز المسار للاستوديو…"
             viewModelScope.launch {
                 val prepared = withContext(Dispatchers.IO) {
                     val dir = (project.projectDir() ?: File(appContext.filesDir, "jobs/${project.id}")).apply { mkdirs() }
@@ -1121,7 +1143,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val vocFile = File(project.vocalsWavPath)
         val instFile = File(project.instrumentalWavPath)
         if (!vocFile.exists()) {
-            snackbarMessage = "ملف الصوت غير موجود على الجهاز"
+            snackbarMessage = if (isEn) "Audio file not found on device" else "ملف الصوت غير موجود على الجهاز"
             return
         }
         val origFile = project.originalWavPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 44L }
@@ -1183,7 +1205,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             val updated = withContext(Dispatchers.IO) { projectStore.rename(project.id, newTitle) } ?: return@launch
             refreshProjectsAndStorage()
             if (activeProject?.id == project.id) activeProject = updated
-            snackbarMessage = "تم تغيير الاسم"
+            snackbarMessage = if (isEn) "Renamed" else "تم تغيير الاسم"
         }
     }
 
@@ -1204,7 +1226,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             File(appContext.filesDir, "jobs/${project.id}").deleteRecursively()
             withContext(Dispatchers.Main) {
                 refreshProjectsAndStorage()
-                snackbarMessage = "تم حذف المشروع"
+                snackbarMessage = if (isEn) "Project deleted" else "تم حذف المشروع"
             }
         }
     }
@@ -1242,7 +1264,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     ranges = keptRanges,
                     onPositionMs = { pos -> mainHandler.post { positionMs = pos } },
                     onStemLevels = { lvls -> mainHandler.post { stemLevels = lvls } },
-                    onOriginalMismatch = { mainHandler.post { snackbarMessage = "جاري محاذاة الأصلي (A/B)…" } },
+                    onOriginalMismatch = { mainHandler.post { snackbarMessage = if (isEn) "Aligning original (A/B)…" else "جاري محاذاة الأصلي (A/B)…" } },
                     onFinished = { mainHandler.post { isPlaying = false; stemLevels = emptyMap(); updateMediaSessionState(false) } }
                 )
             } else {
@@ -1278,7 +1300,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     ranges = keptRanges,
                     onPositionMs = { pos -> mainHandler.post { positionMs = pos } },
                     onStemLevels = { lvls -> mainHandler.post { stemLevels = lvls } },
-                    onOriginalMismatch = { mainHandler.post { snackbarMessage = "جاري محاذاة الأصلي (A/B)…" } },
+                    onOriginalMismatch = { mainHandler.post { snackbarMessage = if (isEn) "Aligning original (A/B)…" else "جاري محاذاة الأصلي (A/B)…" } },
                     onFinished = { mainHandler.post { isPlaying = false; stemLevels = emptyMap(); updateMediaSessionState(false) } }
                 )
             }
@@ -1316,7 +1338,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     fun setLoopA() {
         loopStartMs = positionMs.coerceIn(0L, durationMs)
         if (loopEndMs != null && loopEndMs!! <= loopStartMs!!) loopEndMs = null
-        snackbarMessage = "بداية التكرار (A): ${loopStartMs!! / 1000}s"
+        snackbarMessage = if (isEn) "Loop start (A): ${loopStartMs!! / 1000}s" else "بداية التكرار (A): ${loopStartMs!! / 1000}s"
     }
 
     fun setLoopB() {
@@ -1324,7 +1346,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         if (positionMs > a + 250L) {
             loopStartMs = a
             loopEndMs = positionMs.coerceIn(a + 250L, durationMs)
-            snackbarMessage = "تم تفعيل A-B Loop (${a / 1000}s → ${loopEndMs!! / 1000}s)"
+            snackbarMessage = if (isEn) "A-B Loop active (${a / 1000}s → ${loopEndMs!! / 1000}s)" else "تم تفعيل A-B Loop (${a / 1000}s → ${loopEndMs!! / 1000}s)"
         }
     }
 
@@ -1387,7 +1409,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 player?.setOriginalWav(null)
             }
             refreshProjectsAndStorage()
-            snackbarMessage = if (freed > 0L) "تم توفير ${AudioGainUtils.formatSizeMb(freed)}" else "المشروع مضغوط بالفعل"
+            snackbarMessage = if (freed > 0L) { if (isEn) "Saved ${AudioGainUtils.formatSizeMb(freed)}" else "تم توفير ${AudioGainUtils.formatSizeMb(freed)}" } else { if (isEn) "Already compressed" else "المشروع مضغوط بالفعل" }
         }
     }
 
@@ -1395,7 +1417,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val targets = savedProjects.filter { it.id in selectedProjectIds }
         if (targets.isEmpty()) return
         viewModelScope.launch {
-            snackbarMessage = "جاري تجهيز ملف ZIP…"
+            snackbarMessage = if (isEn) "Preparing ZIP archive…" else "جاري تجهيز ملف ZIP…"
             runCatching {
                 val outZip = File(appContext.cacheDir, "exports/Naqi_Batch_${System.currentTimeMillis() / 1000}.zip")
                 outZip.parentFile?.mkdirs()
@@ -1432,9 +1454,9 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             }.onSuccess { res ->
                 lastExport = res
                 selectedProjectIds = emptySet()
-                snackbarMessage = "تم حفظ ${targets.size} مشاريع في ${res.displayPath}"
+                snackbarMessage = if (isEn) "Saved ${targets.size} projects to ${res.displayPath}" else "تم حفظ ${targets.size} مشاريع في ${res.displayPath}"
             }.onFailure { err ->
-                snackbarMessage = "فشل ZIP: ${err.localizedMessage}"
+                snackbarMessage = if (isEn) "ZIP failed: ${err.localizedMessage}" else "فشل ZIP: ${err.localizedMessage}"
             }
         }
     }
@@ -1447,14 +1469,14 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val proj = activeProject ?: return
         val cfg = cloudConfig
         if (!cfg.isConfigured || cfg.apiToken.isBlank()) {
-            snackbarMessage = "اربط سيرفر Kaggle أولاً لتفريغ الكلمات"
+            snackbarMessage = if (isEn) "Connect server first" else "اربط السيرفر أولاً"
             return
         }
         val vocSrc = proj.mp3VocalsPath?.let(::File)?.takeIf { it.exists() }
             ?: File(proj.vocalsWavPath).takeIf { it.exists() }
             ?: return
         isTranscribing = true
-        exportMessage = "جاري تفريغ الكلمات بالذكاء الاصطناعي (Whisper)…"
+        exportMessage = if (isEn) "Preparing lyrics…" else "جاري تجهيز الكلمات…"
         viewModelScope.launch {
             runCatching {
                 val extLower = vocSrc.extension.lowercase()
@@ -1475,22 +1497,26 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     vocSrc
                 }
-                val (lang, srt) = CloudSeparatorClient.transcribeVocals(cfg.serverUrl, cfg.apiToken, uploadFile, language)
+                val tr = CloudSeparatorClient.transcribeVocals(cfg.serverUrl, cfg.apiToken, uploadFile, language)
                 if (uploadFile !== vocSrc) uploadFile.delete()
-                lang to srt
-            }.onSuccess { (lang, srt) ->
-                if (srt.isBlank()) {
-                    exportMessage = "لم يتم اكتشاف كلام واضح"
+                tr
+            }.onSuccess { tr ->
+                if (tr.srt.isBlank()) {
+                    exportMessage = if (isEn) "No clear speech detected" else "لم يتم اكتشاف كلام واضح"
                     snackbarMessage = exportMessage
                 } else {
-                    val updated = proj.copy(transcriptSrt = srt, updatedAtEpochMs = System.currentTimeMillis())
+                    val updated = proj.copy(
+                        transcriptSrt = tr.srt,
+                        transcriptWordsJson = tr.linesJson,
+                        updatedAtEpochMs = System.currentTimeMillis()
+                    )
                     activeProject = updated
                     withContext(Dispatchers.IO) { projectStore.save(updated) }
-                    exportMessage = "تم التفريغ ($lang)"
-                    snackbarMessage = "تم استخراج الكلمات بنجاح"
+                    exportMessage = if (isEn) "Lyrics extracted (${tr.language})" else "تم استخراج الكلمات (${tr.language})"
+                    snackbarMessage = if (isEn) "Lyrics extracted" else "تم استخراج الكلمات"
                 }
             }.onFailure { err ->
-                exportMessage = "فشل التفريغ: ${err.localizedMessage}"
+                exportMessage = if (isEn) "Lyrics failed: ${err.localizedMessage}" else "فشل استخراج الكلمات: ${err.localizedMessage}"
                 snackbarMessage = exportMessage
             }
             isTranscribing = false
@@ -1510,10 +1536,10 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     .also { tmp.delete() }
             }.onSuccess { res ->
                 lastExport = res
-                exportMessage = "تم حفظ ملف الترجمة في ${res.displayPath}"
-                snackbarMessage = "تم حفظ ملف SRT"
+                exportMessage = if (isEn) "Saved subtitles to ${res.displayPath}" else "تم حفظ ملف الترجمة في ${res.displayPath}"
+                snackbarMessage = if (isEn) "SRT saved" else "تم حفظ ملف SRT"
             }.onFailure { err ->
-                exportMessage = "فشل حفظ SRT: ${err.localizedMessage}"
+                exportMessage = if (isEn) "SRT save failed: ${err.localizedMessage}" else "فشل حفظ SRT: ${err.localizedMessage}"
                 snackbarMessage = exportMessage
             }
             isStudioBusy = false
@@ -1540,7 +1566,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     fun analyzeGaps() {
         val proj = activeProject ?: return
         isStudioBusy = true
-        exportMessage = "جاري التحليل…"
+        exportMessage = if (isEn) "Analyzing…" else "جاري التحليل…"
         viewModelScope.launch {
             runCatching {
                 withContext(Dispatchers.IO) {
@@ -1551,11 +1577,11 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 gapHistory.reset(detected)
                 syncGapHistory(detected)
                 val stats = GapRemoverEngine.computeStats(detected, gapConfig.speedUpFactor)
-                val msg = if (stats.gapCount == 0) "مفيش فراغات طويلة — قلّل الحد وجرّب" else "تم اكتشاف ${stats.gapCount} فراغ"
+                val msg = if (stats.gapCount == 0) { if (isEn) "No long gaps — lower threshold and retry" else "مفيش فراغات طويلة — قلّل الحد وجرّب" } else { if (isEn) "Found ${stats.gapCount} gaps" else "تم اكتشاف ${stats.gapCount} فراغ" }
                 exportMessage = msg
                 snackbarMessage = msg
             }.onFailure { err ->
-                val msg = "فشل التحليل: ${err.localizedMessage}"
+                val msg = if (isEn) "Analysis failed: ${err.localizedMessage}" else "فشل التحليل: ${err.localizedMessage}"
                 exportMessage = msg
                 snackbarMessage = msg
             }
@@ -1596,9 +1622,9 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         p.playSequence(
             ranges = gapRanges,
             onPositionMs = { pos -> mainHandler.post { positionMs = pos } },
-            onRangeChanged = { idx, s, e -> mainHandler.post { exportMessage = "فراغ ${idx + 1}/${gapRanges.size}: ${s / 1000}s → ${e / 1000}s" } },
+            onRangeChanged = { idx, s, e -> mainHandler.post { exportMessage = if (isEn) "Gap ${idx + 1}/${gapRanges.size}: ${s / 1000}s → ${e / 1000}s" else "فراغ ${idx + 1}/${gapRanges.size}: ${s / 1000}s → ${e / 1000}s" } },
             onStemLevels = { lvls -> mainHandler.post { stemLevels = lvls } },
-            onOriginalMismatch = { mainHandler.post { snackbarMessage = "جاري محاذاة الأصلي (A/B)…" } },
+            onOriginalMismatch = { mainHandler.post { snackbarMessage = if (isEn) "Aligning original (A/B)…" else "جاري محاذاة الأصلي (A/B)…" } },
             onFinished = { mainHandler.post { isPlaying = false; stemLevels = emptyMap() } }
         )
     }
@@ -1608,14 +1634,14 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val keptRanges = GapRemoverEngine.keptPreviewSegments(segments).map { it.startMs to it.endMs }
         if (keptRanges.isEmpty()) return
         isPlaying = true
-        exportMessage = "معاينة بعد القص…"
+        exportMessage = if (isEn) "Previewing after cuts…" else "معاينة بعد القص…"
         p.playSequence(
             ranges = keptRanges,
             onPositionMs = { pos -> mainHandler.post { positionMs = pos } },
             onRangeChanged = { _, _, _ -> },
             onStemLevels = { lvls -> mainHandler.post { stemLevels = lvls } },
-            onOriginalMismatch = { mainHandler.post { snackbarMessage = "جاري محاذاة الأصلي (A/B)…" } },
-            onFinished = { mainHandler.post { isPlaying = false; stemLevels = emptyMap(); exportMessage = "انتهت المعاينة" } }
+            onOriginalMismatch = { mainHandler.post { snackbarMessage = if (isEn) "Aligning original (A/B)…" else "جاري محاذاة الأصلي (A/B)…" } },
+            onFinished = { mainHandler.post { isPlaying = false; stemLevels = emptyMap(); exportMessage = if (isEn) "Preview ended" else "انتهت المعاينة" } }
         )
     }
 
@@ -1633,16 +1659,16 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             else -> "audio/mpeg"
         }
         isStudioBusy = true
-        exportMessage = "حفظ ${ext.uppercase()}…"
+        exportMessage = if (isEn) "Saving ${ext.uppercase()}…" else "حفظ ${ext.uppercase()}…"
         viewModelScope.launch {
             runCatching {
                 PublicExporter.saveToDownloads(appContext, src, "${safeStem(proj.title)}_$suffix.$ext", mime)
             }.onSuccess { res ->
                 lastExport = res
-                exportMessage = "تم الحفظ في ${res.displayPath}"
-                snackbarMessage = "تم حفظ ${ext.uppercase()} في Downloads/NaqiStudio"
+                exportMessage = if (isEn) "Saved to ${res.displayPath}" else "تم الحفظ في ${res.displayPath}"
+                snackbarMessage = if (isEn) "Saved ${ext.uppercase()} to Downloads/NaqiStudio" else "تم حفظ ${ext.uppercase()} في Downloads/NaqiStudio"
             }.onFailure { err ->
-                exportMessage = "فشل: ${err.localizedMessage}"
+                exportMessage = if (isEn) "Failed: ${err.localizedMessage}" else "فشل: ${err.localizedMessage}"
                 snackbarMessage = exportMessage
             }
             isStudioBusy = false
@@ -1657,7 +1683,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         }
         val wavPath = proj.extraStems[stemKey] ?: return
         isStudioBusy = true
-        exportMessage = "تصدير $stemKey…"
+        exportMessage = if (isEn) "Exporting $stemKey…" else "تصدير $stemKey…"
         viewModelScope.launch {
             runCatching {
                 val stem = safeStem(proj.title)
@@ -1671,10 +1697,10 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 PublicExporter.saveToDownloads(appContext, tmpWav, "${stem}_$stemKey.wav", "audio/wav").also { tmpWav.delete() }
             }.onSuccess { res ->
                 lastExport = res
-                exportMessage = "تم الحفظ في ${res.displayPath}"
-                snackbarMessage = "تم التصدير إلى Downloads/NaqiStudio"
+                exportMessage = if (isEn) "Saved to ${res.displayPath}" else "تم الحفظ في ${res.displayPath}"
+                snackbarMessage = if (isEn) "Exported to Downloads/NaqiStudio" else "تم التصدير إلى Downloads/NaqiStudio"
             }.onFailure { err ->
-                exportMessage = "فشل: ${err.localizedMessage}"
+                exportMessage = if (isEn) "Failed: ${err.localizedMessage}" else "فشل: ${err.localizedMessage}"
                 snackbarMessage = exportMessage
             }
             isStudioBusy = false
@@ -1772,7 +1798,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     fun exportAudio(format: String) {
         val proj = activeProject ?: return
         isStudioBusy = true
-        exportMessage = if (masteringEnabled) "تصدير مع الماستر…" else "جاري التصدير…"
+        exportMessage = if (masteringEnabled) { if (isEn) "Exporting with Master…" else "تصدير مع الماستر…" } else { if (isEn) "Exporting…" else "جاري التصدير…" }
         viewModelScope.launch {
             runCatching {
                 val stem = safeStem(proj.title)
@@ -1866,10 +1892,10 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }.onSuccess { res ->
                 lastExport = res
-                exportMessage = "تم الحفظ في ${res.displayPath}"
-                snackbarMessage = "تم التصدير إلى Downloads/NaqiStudio"
+                exportMessage = if (isEn) "Saved to ${res.displayPath}" else "تم الحفظ في ${res.displayPath}"
+                snackbarMessage = if (isEn) "Exported to Downloads/NaqiStudio" else "تم التصدير إلى Downloads/NaqiStudio"
             }.onFailure { err ->
-                exportMessage = "فشل: ${err.localizedMessage}"
+                exportMessage = if (isEn) "Failed: ${err.localizedMessage}" else "فشل: ${err.localizedMessage}"
                 snackbarMessage = exportMessage
             }
             isStudioBusy = false
@@ -1879,7 +1905,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     fun exportVideo() {
         val proj = activeProject ?: return
         isStudioBusy = true
-        exportMessage = "جاري تصدير الفيديو…"
+        exportMessage = if (isEn) "Exporting video…" else "جاري تصدير الفيديو…"
         viewModelScope.launch {
             runCatching {
                 val stem = safeStem(proj.title)
@@ -1902,7 +1928,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 tmpWav.delete(); tmpM4a.delete()
 
                 val outputToSave = if (needsSyncCut) {
-                    exportMessage = "جاري قص ومزامنة الفيديو…"
+                    exportMessage = if (isEn) "Cutting & syncing video…" else "جاري قص ومزامنة الفيديو…"
                     VideoSegmentCutter.exportCutAndSpedVideo(
                         context = appContext,
                         fullLengthMp4 = muxedFullMp4,
@@ -1911,7 +1937,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                         outputMp4 = finalMp4,
                         pitch = mixerState.pitch,
                         tempo = mixerState.tempo,
-                        onProgress = { pct -> exportMessage = "تصدير الفيديو: $pct%" }
+                        onProgress = { pct -> exportMessage = if (isEn) "Exporting video: $pct%" else "تصدير الفيديو: $pct%" }
                     )
                     muxedFullMp4.delete()
                     finalMp4
@@ -1923,10 +1949,10 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     .also { outputToSave.delete() }
             }.onSuccess { res ->
                 lastExport = res
-                exportMessage = "تم الحفظ في ${res.displayPath}"
-                snackbarMessage = "تم حفظ الفيديو في Downloads/NaqiStudio"
+                exportMessage = if (isEn) "Saved to ${res.displayPath}" else "تم الحفظ في ${res.displayPath}"
+                snackbarMessage = if (isEn) "Video saved to Downloads/NaqiStudio" else "تم حفظ الفيديو في Downloads/NaqiStudio"
             }.onFailure { err ->
-                exportMessage = "فشل الفيديو: ${err.localizedMessage}"
+                exportMessage = if (isEn) "Video failed: ${err.localizedMessage}" else "فشل الفيديو: ${err.localizedMessage}"
                 snackbarMessage = exportMessage
             }
             isStudioBusy = false

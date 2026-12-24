@@ -50,6 +50,7 @@ import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -103,6 +104,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -210,7 +212,7 @@ fun MainScreen(
             vm.separationState.isRunning -> {
                 SeparatingProgressScreen(
                     state = vm.separationState,
-                    title = vm.importedMedia?.displayName ?: vm.batchItems.firstOrNull()?.displayName ?: "ملف صوتي",
+                    title = vm.importedMedia?.displayName ?: vm.batchItems.firstOrNull()?.displayName ?: if (s.isEn) "Audio file" else "ملف صوتي",
                     onCancel = { if (vm.batchItems.isNotEmpty()) vm.cancelBatch() else vm.cancelActiveCloudJob() }
                 )
             }
@@ -339,6 +341,98 @@ fun MainScreen(
                 onInstallUpdate = vm::installAvailableUpdate,
                 onDone = { showSettingsSheet = false }
             )
+        }
+    }
+
+    val promptRelease = vm.availableUpdate
+    if (promptRelease != null && vm.dismissedUpdateTag != promptRelease.tagName && !vm.separationState.isRunning) {
+        Dialog(onDismissRequest = { if (!vm.isDownloadingUpdate) vm.dismissUpdatePrompt() }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(26.dp))
+                    .background(Brush.verticalGradient(listOf(StemVocals.copy(alpha = 0.20f), GlassSheet)))
+                    .border(1.dp, StemVocals.copy(alpha = 0.50f), RoundedCornerShape(26.dp))
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(StemVocals.copy(alpha = 0.20f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Outlined.SystemUpdate, null, tint = StemVocals, modifier = Modifier.size(24.dp))
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "${s.updateReady} • ${promptRelease.tagName}",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = InkPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        val meta = buildList {
+                            add("${BuildConfig.VERSION_NAME} → ${promptRelease.tagName}")
+                            if (promptRelease.sizeBytes > 0L) add(AudioGainUtils.formatSizeMb(promptRelease.sizeBytes))
+                        }.joinToString(" • ")
+                        Text(meta, style = MonoReadoutStyle.copy(color = StemVocals))
+                    }
+                }
+                if (promptRelease.notes.isNotBlank()) {
+                    Text(
+                        promptRelease.notes.take(200),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkMuted
+                    )
+                }
+                if (vm.isDownloadingUpdate) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LinearProgressIndicator(
+                            progress = { vm.updateDownloadProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(999.dp)),
+                            color = StemVocals,
+                            trackColor = Color.White.copy(alpha = 0.12f)
+                        )
+                        Text(
+                            "${(vm.updateDownloadProgress * 100).toInt()}% • ${s.downloading}",
+                            style = MonoReadoutStyle.copy(color = StemVocals)
+                        )
+                    }
+                } else if (!vm.updateStatusText.isNullOrBlank()) {
+                    Text(vm.updateStatusText ?: "", style = MaterialTheme.typography.bodySmall, color = InkMuted)
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedButton(
+                        onClick = vm::dismissUpdatePrompt,
+                        enabled = !vm.isDownloadingUpdate,
+                        modifier = Modifier.weight(1f).height(46.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, GlassStroke)
+                    ) {
+                        Text(if (s.isEn) "Later" else "لاحقاً", color = InkMuted)
+                    }
+                    Button(
+                        onClick = vm::installAvailableUpdate,
+                        enabled = !vm.isDownloadingUpdate,
+                        modifier = Modifier.weight(1.3f).height(46.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = StemVocals, contentColor = StageBlack)
+                    ) {
+                        Text(
+                            if (vm.isDownloadingUpdate) "${(vm.updateDownloadProgress * 100).toInt()}%" else s.updateNow,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -561,10 +655,10 @@ private fun LibraryHomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("${vm.selectedProjectIds.size} محدد", style = MaterialTheme.typography.labelMedium, color = InkPrimary, modifier = Modifier.weight(1f))
-                    TextButton(onClick = vm::exportSelectedAsZip) { Text("تصدير ZIP", color = StemVocals) }
-                    TextButton(onClick = vm::deleteSelectedProjects) { Text("حذف", color = GapCrimson) }
-                    TextButton(onClick = vm::clearProjectSelection) { Text("إلغاء", color = InkMuted) }
+                    Text(if (s.isEn) "${vm.selectedProjectIds.size} selected" else "${vm.selectedProjectIds.size} محدد", style = MaterialTheme.typography.labelMedium, color = InkPrimary, modifier = Modifier.weight(1f))
+                    TextButton(onClick = vm::exportSelectedAsZip) { Text(if (s.isEn) "Export ZIP" else "تصدير ZIP", color = StemVocals) }
+                    TextButton(onClick = vm::deleteSelectedProjects) { Text(if (s.isEn) "Delete" else "حذف", color = GapCrimson) }
+                    TextButton(onClick = vm::clearProjectSelection) { Text(if (s.isEn) "Cancel" else "إلغاء", color = InkMuted) }
                 }
             }
 
@@ -618,14 +712,14 @@ private fun LibraryHomeScreen(
                                         Text(s.continueWork, style = MaterialTheme.typography.labelMedium, color = accent)
                                         Text(hero.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
                                         Text(
-                                            if (heroSize > 0L) "${presetBadge(hero)} • ${AudioGainUtils.formatSizeMb(heroSize)}" else presetBadge(hero),
+                                            if (heroSize > 0L) "${presetBadge(hero, s.isEn)} • ${AudioGainUtils.formatSizeMb(heroSize)}" else presetBadge(hero, s.isEn),
                                             style = MonoReadoutStyle
                                         )
                                     }
                                     Box(
                                         modifier = Modifier.size(44.dp).clip(CircleShape).background(InkPrimary),
                                         contentAlignment = Alignment.Center
-                                    ) { Icon(Icons.Outlined.PlayArrow, "فتح", tint = StageBlack, modifier = Modifier.size(22.dp)) }
+                                    ) { Icon(Icons.Outlined.PlayArrow, if (s.isEn) "Open" else "فتح", tint = StageBlack, modifier = Modifier.size(22.dp)) }
                                 }
                             }
                             Spacer(Modifier.height(4.dp))
@@ -662,29 +756,29 @@ private fun LibraryHomeScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(proj.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(presetBadge(proj), style = MaterialTheme.typography.bodySmall, color = coverColors.first())
+                                    Text(presetBadge(proj, s.isEn), style = MaterialTheme.typography.bodySmall, color = coverColors.first())
                                     if (sz > 0L) Text(AudioGainUtils.formatSizeMb(sz), style = MonoReadoutStyle)
                                 }
                             }
                             Box {
                                 IconButton(onClick = { menuOpen = true }) {
-                                    Icon(Icons.Outlined.MoreVert, "خيارات", tint = InkMuted)
+                                    Icon(Icons.Outlined.MoreVert, if (s.isEn) "Options" else "خيارات", tint = InkMuted)
                                 }
                                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, containerColor = GlassSheet) {
                                     DropdownMenuItem(
-                                        text = { Text(if (proj.id in vm.selectedProjectIds) "إلغاء التحديد" else "تحديد للدفعة (ZIP)", color = StemMusic) },
+                                        text = { Text(if (proj.id in vm.selectedProjectIds) (if (s.isEn) "Unselect" else "إلغاء التحديد") else (if (s.isEn) "Select for ZIP" else "تحديد للدفعة (ZIP)"), color = StemMusic) },
                                         onClick = { menuOpen = false; vm.toggleProjectSelection(proj.id) }
                                     )
                                     DropdownMenuItem(
-                                        text = { Text("توفير المساحة", color = StemVocals) },
+                                        text = { Text(if (s.isEn) "Free up space" else "توفير المساحة", color = StemVocals) },
                                         onClick = { menuOpen = false; vm.compactProjectStorage(proj) }
                                     )
                                     DropdownMenuItem(
-                                        text = { Text("إعادة تسمية", color = InkPrimary) },
+                                        text = { Text(if (s.isEn) "Rename" else "إعادة تسمية", color = InkPrimary) },
                                         onClick = { menuOpen = false; renamingProject = proj; renameText = proj.title }
                                     )
                                     DropdownMenuItem(
-                                        text = { Text("حذف", color = GapCrimson) },
+                                        text = { Text(if (s.isEn) "Delete" else "حذف", color = GapCrimson) },
                                         onClick = { menuOpen = false; vm.deleteProject(proj) }
                                     )
                                 }
@@ -755,7 +849,7 @@ private fun LibraryHomeScreen(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Outlined.Add, "إضافة ملف", tint = StageBlack, modifier = Modifier.size(28.dp))
+                Icon(Icons.Outlined.Add, if (s.isEn) "Add file" else "إضافة ملف", tint = StageBlack, modifier = Modifier.size(28.dp))
             }
         }
     }
@@ -764,10 +858,10 @@ private fun LibraryHomeScreen(
         AlertDialog(
             onDismissRequest = { renamingProject = null },
             containerColor = GlassSheet,
-            title = { Text("إعادة تسمية") },
+            title = { Text(if (s.isEn) "Rename" else "إعادة تسمية") },
             text = { OutlinedTextField(renameText, { renameText = it }, singleLine = true, modifier = Modifier.fillMaxWidth()) },
-            confirmButton = { TextButton(onClick = { vm.renameProject(proj, renameText); renamingProject = null }) { Text("حفظ", color = StemMusic) } },
-            dismissButton = { TextButton(onClick = { renamingProject = null }) { Text("إلغاء", color = InkMuted) } }
+            confirmButton = { TextButton(onClick = { vm.renameProject(proj, renameText); renamingProject = null }) { Text(if (s.isEn) "Save" else "حفظ", color = StemMusic) } },
+            dismissButton = { TextButton(onClick = { renamingProject = null }) { Text(if (s.isEn) "Cancel" else "إلغاء", color = InkMuted) } }
         )
     }
 }
@@ -929,7 +1023,7 @@ private fun SeparatingProgressScreen(
                 }
 
                 Spacer(Modifier.height(18.dp))
-                Text(state.statusText.ifBlank { "جاري فصل المسارات…" }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+                Text(state.statusText.ifBlank { if (LocalAppStrings.current.isEn) "Separating stems…" else "جاري فصل المسارات…" }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
                 Spacer(Modifier.height(6.dp))
                 Text(title, style = MaterialTheme.typography.bodySmall, maxLines = 1)
                 Spacer(Modifier.height(10.dp))
@@ -972,6 +1066,7 @@ private fun ImportBottomSheet(
     onStartBatch: () -> Unit,
     onStartJumpcut: () -> Unit
 ) {
+    val s = LocalAppStrings.current
     val media = vm.importedMedia
     val cfg = vm.cloudConfig
     val activePreset = cfg.preset
@@ -984,21 +1079,21 @@ private fun ImportBottomSheet(
             .padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("إضافة ملف جديد", style = MaterialTheme.typography.headlineSmall)
+        Text(if (s.isEn) "New track" else "إضافة ملف جديد", style = MaterialTheme.typography.headlineSmall)
 
         // 3 source tiles
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            SourceTile(Modifier.weight(1f), Icons.Outlined.AudioFile, "صوت", StemVocals, onPickAudio)
-            SourceTile(Modifier.weight(1f), Icons.Outlined.VideoFile, "فيديو", StemDrums, onPickVideo)
-            SourceTile(Modifier.weight(1f), Icons.Outlined.QueueMusic, "دفعة", StemMusic, onPickBatch)
+            SourceTile(Modifier.weight(1f), Icons.Outlined.AudioFile, if (s.isEn) "Audio" else "صوت", StemVocals, onPickAudio)
+            SourceTile(Modifier.weight(1f), Icons.Outlined.VideoFile, if (s.isEn) "Video" else "فيديو", StemDrums, onPickVideo)
+            SourceTile(Modifier.weight(1f), Icons.Outlined.QueueMusic, if (s.isEn) "Batch" else "دفعة", StemMusic, onPickBatch)
         }
 
         if (vm.isImporting) LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = StemMusic)
         if (!vm.importError.isNullOrBlank()) Text(vm.importError!!, color = GapCrimson, style = MaterialTheme.typography.bodySmall)
 
         if (vm.batchItems.isNotEmpty()) {
-            Text("دفعة مختارة (${vm.batchItems.size} ملفات)", style = MaterialTheme.typography.titleMedium, color = StemMusic)
-            TextButton(onClick = vm::clearBatch) { Text("مسح القائمة", color = GapCrimson) }
+            Text(if (s.isEn) "Batch selected (${vm.batchItems.size} files)" else "دفعة مختارة (${vm.batchItems.size} ملفات)", style = MaterialTheme.typography.titleMedium, color = StemMusic)
+            TextButton(onClick = vm::clearBatch) { Text(if (s.isEn) "Clear list" else "مسح القائمة", color = GapCrimson) }
         } else if (media != null) {
             Column(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(GlassSoft).padding(12.dp),
@@ -1011,25 +1106,25 @@ private fun ImportBottomSheet(
                 }
                 if (media.durationMs > 2000L) {
                     val maxMs = media.durationMs.toFloat()
-                    val s = vm.trimStartMs.toFloat().coerceIn(0f, maxMs)
-                    val e = vm.trimEndMs.toFloat().coerceIn(s, maxMs)
+                    val tStart = vm.trimStartMs.toFloat().coerceIn(0f, maxMs)
+                    val tEnd = vm.trimEndMs.toFloat().coerceIn(tStart, maxMs)
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         RangeSlider(
-                            value = s..e,
+                            value = tStart..tEnd,
                             onValueChange = { vm.updateTrim(it.start.toLong(), it.endInclusive.toLong()) },
                             valueRange = 0f..maxMs,
                             colors = SliderDefaults.colors(thumbColor = InkPrimary, activeTrackColor = StemMusic)
                         )
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(formatDuration(s.toLong()), style = MonoReadoutStyle)
-                            Text(formatDuration(e.toLong()), style = MonoReadoutStyle)
+                            Text(formatDuration(tStart.toLong()), style = MonoReadoutStyle)
+                            Text(formatDuration(tEnd.toLong()), style = MonoReadoutStyle)
                         }
                     }
                 }
             }
         }
 
-        Text("اختار الوضع", style = MaterialTheme.typography.bodySmall)
+        Text(if (s.isEn) "Mode" else "الوضع", style = MaterialTheme.typography.bodySmall)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             CloudPreset.entries.forEach { preset ->
                 val sel = activePreset == preset
@@ -1044,8 +1139,8 @@ private fun ImportBottomSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text(preset.label, style = MaterialTheme.typography.titleMedium, color = if (sel) InkPrimary else InkMuted)
-                        Text(preset.hint, style = MaterialTheme.typography.bodySmall)
+                        Text(preset.displayLabel(s.isEn), style = MaterialTheme.typography.titleMedium, color = if (sel) InkPrimary else InkMuted)
+                        Text(preset.displayHint(s.isEn), style = MaterialTheme.typography.bodySmall)
                     }
                     if (sel) Box(Modifier.size(10.dp).clip(CircleShape).background(StemMusic))
                 }
@@ -1070,7 +1165,7 @@ private fun ImportBottomSheet(
                                 maxLines = 1
                             )
                             Text(
-                                m.description,
+                                m.displayDescription(s.isEn),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (sel) StageBlack.copy(alpha = 0.65f) else InkMuted,
                                 maxLines = 1
@@ -1080,7 +1175,7 @@ private fun ImportBottomSheet(
                 }
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("إزالة الصدى (De-Reverb)", style = MaterialTheme.typography.bodyMedium)
+                Text(if (s.isEn) "Remove reverb (De-Reverb)" else "إزالة الصدى", style = MaterialTheme.typography.bodyMedium)
                 Switch(
                     checked = cfg.applyDereverb,
                     onCheckedChange = { vm.updateCloudConfig(cfg.copy(applyDereverb = it)) },
@@ -1089,7 +1184,7 @@ private fun ImportBottomSheet(
             }
         }
 
-        Text("عاوز تحتفظ بإيه؟ (الصوت أو الموسيقى أسرع 50%)", style = MaterialTheme.typography.bodySmall)
+        Text(if (s.isEn) "Keep stems (single stem is ~50% faster)" else "الاحتفاظ بـ (مسار واحد أسرع 50%)", style = MaterialTheme.typography.bodySmall)
         Row(
             modifier = Modifier.fillMaxWidth().height(42.dp).clip(RoundedCornerShape(14.dp)).background(GlassSoft).padding(3.dp)
         ) {
@@ -1100,11 +1195,7 @@ private fun ImportBottomSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        when (km) {
-                            CloudKeepMode.BOTH -> "الاثنين"
-                            CloudKeepMode.VOCALS -> "الصوت فقط"
-                            CloudKeepMode.INSTRUMENTAL -> "الموسيقى فقط"
-                        },
+                        km.displayLabel(s.isEn),
                         style = MaterialTheme.typography.labelMedium,
                         color = if (sel) StageBlack else InkMuted,
                         fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
@@ -1116,8 +1207,8 @@ private fun ImportBottomSheet(
 
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f)) {
-                Text("حفظ تلقائي في Music/NaqiStudio", style = MaterialTheme.typography.bodyMedium)
-                Text("يشتغل في الخلفية ويحفظ الكل مرة واحدة مع إشعار", style = MaterialTheme.typography.bodySmall)
+                Text(if (s.isEn) "Auto-save to Music/NaqiStudio" else "حفظ تلقائي في Music/NaqiStudio", style = MaterialTheme.typography.bodyMedium)
+                Text(if (s.isEn) "Runs in background and notifies when done" else "يعمل في الخلفية ويرسل إشعاراً عند الانتهاء", style = MaterialTheme.typography.bodySmall)
             }
             Switch(
                 checked = cfg.autoSaveToDevice,
@@ -1126,7 +1217,7 @@ private fun ImportBottomSheet(
             )
         }
 
-        Text("صيغة المسارات المرجعة من السيرفر", style = MaterialTheme.typography.bodySmall)
+        Text(if (s.isEn) "Output format" else "صيغة الملف", style = MaterialTheme.typography.bodySmall)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             items(CloudOutputFormat.entries) { fmt ->
                 val sel = cfg.selectedOutputFormatId == fmt.id
@@ -1137,7 +1228,7 @@ private fun ImportBottomSheet(
                 ) {
                     Column(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(fmt.label, style = MonoReadoutBrightStyle, color = if (sel) StageBlack else InkPrimary, fontWeight = FontWeight.Bold)
-                        Text(fmt.hint, style = MaterialTheme.typography.bodySmall, color = if (sel) StageBlack.copy(alpha = 0.65f) else InkMuted)
+                        Text(fmt.displayHint(s.isEn), style = MaterialTheme.typography.bodySmall, color = if (sel) StageBlack.copy(alpha = 0.65f) else InkMuted)
                     }
                 }
             }
@@ -1152,7 +1243,7 @@ private fun ImportBottomSheet(
                     modifier = Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(11.dp)).background(if (sel) InkPrimary else Color.Transparent).clickable { vm.updateCloudConfig(cfg.copy(selectedQualityId = q.id)) },
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(q.label, style = MaterialTheme.typography.labelMedium, color = if (sel) StageBlack else InkMuted, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                    Text(q.displayLabel(s.isEn), style = MaterialTheme.typography.labelMedium, color = if (sel) StageBlack else InkMuted, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
                 }
             }
         }
@@ -1161,22 +1252,22 @@ private fun ImportBottomSheet(
             OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth().height(46.dp), shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, StemDrums)) {
                 Icon(Icons.Outlined.QrCodeScanner, null, tint = StemDrums, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("امسح QR من Kaggle للربط أولاً", color = StemDrums)
+                Text(if (s.isEn) "Scan server QR to connect first" else "امسح QR للربط أولاً", color = StemDrums)
             }
         }
 
         if (vm.batchItems.isNotEmpty()) {
             Button(onClick = onStartBatch, enabled = serverReady, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(18.dp), colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = StageBlack)) {
-                Text("ابدأ الدفعة (${vm.batchItems.size})", fontWeight = FontWeight.Bold)
+                Text(if (s.isEn) "Start batch (${vm.batchItems.size})" else "ابدأ الدفعة (${vm.batchItems.size})", fontWeight = FontWeight.Bold)
             }
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Button(onClick = onStartSeparation, enabled = media != null && serverReady, modifier = Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(18.dp), colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = StageBlack)) {
-                    Text("ابدأ الفصل الآن", fontWeight = FontWeight.Bold)
+                    Text(if (s.isEn) "Start separation" else "ابدأ الفصل", fontWeight = FontWeight.Bold)
                 }
                 if (media != null) {
                     OutlinedButton(onClick = onStartJumpcut, modifier = Modifier.height(52.dp), shape = RoundedCornerShape(18.dp), border = BorderStroke(1.dp, GlassStroke)) {
-                        Icon(Icons.Outlined.ContentCut, "شيل السكاتات محلياً", tint = StemVocals, modifier = Modifier.size(20.dp))
+                        Icon(Icons.Outlined.ContentCut, if (s.isEn) "Cut silence locally" else "شيل السكاتات محلياً", tint = StemVocals, modifier = Modifier.size(20.dp))
                     }
                 }
             }
@@ -1221,72 +1312,73 @@ private fun ServerQrSheet(
     onInstallUpdate: () -> Unit,
     onDone: () -> Unit
 ) {
+    val s = LocalAppStrings.current
     var url by remember(config.serverUrl) { mutableStateOf(config.serverUrl) }
     var token by remember(config.apiToken) { mutableStateOf(config.apiToken) }
     val isPlainHttp = url.trim().startsWith("http://", ignoreCase = true)
 
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("ربط السيرفر", style = MaterialTheme.typography.headlineSmall)
+            Text(if (s.isEn) "Connect server" else "ربط السيرفر", style = MaterialTheme.typography.headlineSmall)
             Text("GPU CLOUD", style = MonoReadoutStyle.copy(color = StemVocals))
         }
         Button(onClick = onScanQr, modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = StageBlack)) {
             Icon(Icons.Outlined.QrCodeScanner, null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text("مسح QR Code من Kaggle", fontWeight = FontWeight.Bold)
+            Text(if (s.isEn) "Scan QR code" else "مسح QR Code", fontWeight = FontWeight.Bold)
         }
         OutlinedTextField(value = url, onValueChange = { url = it; onSave(config.copy(serverUrl = it, apiToken = token)) }, label = { Text("Server URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         if (isPlainHttp) {
-            Text("Android 9+ يمنع روابط http:// العامة — استخدم https://.", style = MaterialTheme.typography.bodySmall, color = StemDrums)
+            Text(if (s.isEn) "Android 9+ blocks public http:// URLs — use https://." else "Android 9+ يمنع روابط http:// العامة — استخدم https://.", style = MaterialTheme.typography.bodySmall, color = StemDrums)
         }
         OutlinedTextField(value = token, onValueChange = { token = it; onSave(config.copy(serverUrl = url, apiToken = it)) }, label = { Text("API Token") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(onClick = onTest, enabled = !isTesting, modifier = Modifier.weight(1f).height(46.dp), shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, GlassStroke)) {
-                if (isTesting) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = InkPrimary) else Text("اختبار", color = InkPrimary)
+                if (isTesting) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = InkPrimary) else Text(if (s.isEn) "Test" else "اختبار", color = InkPrimary)
             }
             Button(onClick = onDone, modifier = Modifier.weight(1f).height(46.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = StemMusic, contentColor = StageBlack)) {
-                Text("حفظ", fontWeight = FontWeight.Bold)
+                Text(if (s.isEn) "Save" else "حفظ", fontWeight = FontWeight.Bold)
             }
         }
         if (!testMessage.isNullOrBlank()) {
-            val ok = testMessage.startsWith("متصل")
+            val ok = testMessage.startsWith("متصل") || testMessage.startsWith("Connected")
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 LedIndicator(active = true, activeColor = if (ok) StemVocals else GapCrimson)
                 Text(testMessage, style = MaterialTheme.typography.bodySmall, color = if (ok) StemVocals else GapCrimson)
             }
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(cacheMessage ?: "الكاش: ${AudioGainUtils.formatSizeMb(cacheSizeBytes)}", style = MonoReadoutStyle)
+            Text(cacheMessage ?: "${if (s.isEn) "Cache" else "الكاش"}: ${AudioGainUtils.formatSizeMb(cacheSizeBytes)}", style = MonoReadoutStyle)
             TextButton(onClick = onClearCache) {
                 Icon(Icons.Outlined.CleaningServices, null, modifier = Modifier.size(15.dp), tint = StemDrums)
                 Spacer(Modifier.width(4.dp))
-                Text("تنظيف الكاش", color = StemDrums)
+                Text(if (s.isEn) "Clear cache" else "تنظيف الكاش", color = StemDrums)
             }
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Text(
-                updateStatus ?: "الإصدار ${BuildConfig.VERSION_NAME} (#${BuildConfig.CI_BUILD_NUMBER})",
+                updateStatus ?: "${if (s.isEn) "Version" else "الإصدار"} ${BuildConfig.VERSION_NAME} (#${BuildConfig.CI_BUILD_NUMBER})",
                 style = MaterialTheme.typography.bodySmall,
                 color = if (availableUpdateTag != null) StemVocals else InkMuted,
                 modifier = Modifier.weight(1f)
             )
             if (availableUpdateTag != null) {
                 TextButton(onClick = onInstallUpdate, enabled = !isDownloadingUpdate) {
-                    Text(if (isDownloadingUpdate) "${(updateProgress * 100).toInt()}%" else "تحديث الآن", color = StemVocals, fontWeight = FontWeight.Bold)
+                    Text(if (isDownloadingUpdate) "${(updateProgress * 100).toInt()}%" else (if (s.isEn) "Update now" else "تحديث الآن"), color = StemVocals, fontWeight = FontWeight.Bold)
                 }
             } else {
                 TextButton(onClick = onCheckUpdate, enabled = !isCheckingUpdate) {
-                    Text(if (isCheckingUpdate) "جاري…" else "فحص التحديثات", color = StemMusic)
+                    Text(if (isCheckingUpdate) "…" else (if (s.isEn) "Check updates" else "فحص التحديثات"), color = StemMusic)
                 }
             }
         }
-        Text("نقي ستوديو ${BuildConfig.VERSION_NAME} • بدون إعلانات أو تتبع • ملفاتك على جهازك فقط.", style = MaterialTheme.typography.bodySmall)
+        Text(if (s.isEn) "Naqi Studio ${BuildConfig.VERSION_NAME} • Ad-free • Local-first." else "نقي ستوديو ${BuildConfig.VERSION_NAME} • بدون إعلانات أو تتبع • ملفاتك على جهازك فقط.", style = MaterialTheme.typography.bodySmall)
     }
 }
 
-private fun presetBadge(proj: StudioProject): String = when {
-    proj.isJumpcutOnly -> "Jumpcut"
-    proj.presetId != CloudPreset.STANDARD.id -> CloudPreset.fromId(proj.presetId).label
+private fun presetBadge(proj: StudioProject, isEn: Boolean = false): String = when {
+    proj.isJumpcutOnly -> if (isEn) "Auto Cut" else "قص تلقائي"
+    proj.presetId != CloudPreset.STANDARD.id -> CloudPreset.fromId(proj.presetId).displayLabel(isEn)
     else -> proj.modelId.uppercase().take(10)
 }
 

@@ -310,7 +310,7 @@ fun SettingsScreen(
                                 shape = RoundedCornerShape(12.dp)
                             ) {
                                 Text(
-                                    if (s.isEn) p.id.replaceFirstChar(Char::uppercase) else p.label,
+                                    p.displayLabel(s.isEn),
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (sel) StageBlack else InkMuted,
@@ -356,7 +356,7 @@ fun SettingsScreen(
                                 modifier = Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(11.dp)).background(if (sel) accent else Color.Transparent).clickable { vm.updateCloudConfig(cfg.copy(selectedQualityId = q.id)) },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(if (s.isEn) q.id.replaceFirstChar(Char::uppercase) else q.label, style = MaterialTheme.typography.labelMedium, color = if (sel) StageBlack else InkMuted, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                                Text(q.displayLabel(s.isEn), style = MaterialTheme.typography.labelMedium, color = if (sel) StageBlack else InkMuted, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
                             }
                         }
                     }
@@ -374,11 +374,7 @@ fun SettingsScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    if (s.isEn) km.labelEn else when (km) {
-                                        CloudKeepMode.BOTH -> "الاثنين"
-                                        CloudKeepMode.VOCALS -> "الصوت فقط"
-                                        CloudKeepMode.INSTRUMENTAL -> "الموسيقى فقط"
-                                    },
+                                    km.displayLabel(s.isEn),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (sel) StageBlack else InkMuted,
                                     fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
@@ -415,7 +411,7 @@ fun SettingsScreen(
                                 shape = RoundedCornerShape(12.dp)
                             ) {
                                 Text(
-                                    if (s.isEn) "${t.id.replaceFirstChar(Char::uppercase)} (${t.targetLufs.toInt()} LUFS)" else t.label,
+                                    t.displayLabel(s.isEn),
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (sel) StageBlack else InkMuted,

@@ -29,6 +29,7 @@ data class StudioProject(
     val musicalKey: String? = null,
     val bpm: Int? = null,
     val transcriptSrt: String? = null,
+    val transcriptWordsJson: String? = null,
     val keepModeId: String = "both",
     val savedDisplayPath: String? = null,
     val updatedAtEpochMs: Long = System.currentTimeMillis()

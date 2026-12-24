@@ -100,7 +100,7 @@ class MultiTrackPlayer(
     private val sessionCounter = AtomicLong(0L)
     private val isPlaying = AtomicBoolean(false)
     private val currentFrame = AtomicLong(0L)
-    private val seekFlushRequested = AtomicBoolean(false)
+    private val seekTargetFrame = AtomicLong(-1L)
     private val mixerState = AtomicReference(MixerState())
     private val audioTrackRef = AtomicReference<AudioTrack?>(null)
 
@@ -150,8 +150,8 @@ class MultiTrackPlayer(
 
     fun seekToMs(ms: Long) {
         val target = ((ms * sampleRateHz) / 1000L).coerceIn(0L, totalFrames)
+        seekTargetFrame.set(target)
         currentFrame.set(target)
-        seekFlushRequested.set(true)
     }
 
     fun play(
@@ -268,14 +268,18 @@ class MultiTrackPlayer(
                             onRangeChanged(rangeIdx, rStartMs, rEndMs)
 
                             while (isActive && sessionCounter.get() == mySession) {
-                                if (seekFlushRequested.getAndSet(false)) {
+                                val pendingJump = seekTargetFrame.getAndSet(-1L)
+                                val pos = if (pendingJump >= 0L) {
                                     runCatching {
                                         track.pause()
                                         track.flush()
                                         track.play()
                                     }
+                                    currentFrame.set(pendingJump)
+                                    pendingJump
+                                } else {
+                                    currentFrame.get()
                                 }
-                                val pos = currentFrame.get()
                                 if (pos >= endFrame) break
                                 val count = minOf(blockFrames.toLong(), endFrame - pos).toInt()
                                 val byteLen = count * channels * 2
@@ -415,13 +419,15 @@ class MultiTrackPlayer(
                                     track.write(outBytes, 0, samplesCount * 2)
                                 }
 
-                                val nextPos = pos + framesProcessed
-                                currentFrame.set(nextPos)
-                                val now = System.currentTimeMillis()
-                                if (now - lastUiReportMs >= 50L || nextPos >= endFrame) {
-                                    lastUiReportMs = now
-                                    onPositionMs((nextPos * 1000L) / sampleRateHz)
-                                    onStemLevels(levelMap)
+                                if (seekTargetFrame.get() < 0L) {
+                                    val nextPos = pos + framesProcessed
+                                    currentFrame.compareAndSet(pos, nextPos)
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastUiReportMs >= 50L || nextPos >= endFrame) {
+                                        lastUiReportMs = now
+                                        onPositionMs((nextPos * 1000L) / sampleRateHz)
+                                        onStemLevels(levelMap)
+                                    }
                                 }
                             }
                         }

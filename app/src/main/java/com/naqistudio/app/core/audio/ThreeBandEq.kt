@@ -18,10 +18,12 @@ data class EqSettings(
     val isFlat: Boolean get() = kotlin.math.abs(bassDb) < 0.05f && kotlin.math.abs(midDb) < 0.05f && kotlin.math.abs(airDb) < 0.05f
 }
 
-enum class MasterTarget(val id: String, val label: String, val targetLufs: Float) {
-    YOUTUBE("youtube", "يوتيوب / ريلز (-14)", -14f),
-    PODCAST("podcast", "بودكاست (-16)", -16f),
-    LOUD("loud", "مرتفع (-9)", -9f);
+enum class MasterTarget(val id: String, val label: String, val targetLufs: Float, val labelEn: String = label) {
+    YOUTUBE("youtube", "يوتيوب / ريلز (-14)", -14f, "YouTube / Reels (-14)"),
+    PODCAST("podcast", "بودكاست (-16)", -16f, "Podcast (-16)"),
+    LOUD("loud", "مرتفع (-9)", -9f, "Loud (-9)");
+
+    fun displayLabel(isEn: Boolean): String = if (isEn) labelEn else label
 
     companion object {
         fun fromId(id: String): MasterTarget = entries.firstOrNull { it.id == id } ?: YOUTUBE

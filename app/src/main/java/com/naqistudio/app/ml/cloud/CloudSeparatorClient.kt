@@ -16,6 +16,12 @@ import java.net.URL
 import java.util.UUID
 import java.util.zip.ZipInputStream
 
+data class TranscribeResult(
+    val language: String,
+    val srt: String,
+    val linesJson: String? = null
+)
+
 data class CloudSeparationResult(
     val jobId: String,
     val vocalsFile: File?,
@@ -46,10 +52,13 @@ data class CloudProgressUpdate(
  */
 object CloudSeparatorClient {
 
+    @Volatile
+    var useEnglish: Boolean = false
+
     suspend fun testHealth(serverUrl: String): String = withContext(Dispatchers.IO) {
         val base = CloudConfig.normalizeServerUrl(serverUrl)
         require(base.startsWith("https://") || base.startsWith("http://")) {
-            "الرابط لازم يبدأ بـ https:// أو http://"
+            if (useEnglish) "URL must start with https:// or http://" else "الرابط لازم يبدأ بـ https:// أو http://"
         }
         var lastError: Throwable? = null
         for (attempt in 1..3) {
@@ -66,15 +75,15 @@ object CloudSeparatorClient {
                     ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                 val rttMs = System.currentTimeMillis() - t0
                 if (code !in 200..299) {
-                    error("السيرفر رجّع خطأ ($code): ${body.take(180)}")
+                    error(if (useEnglish) "Server returned error ($code): ${body.take(180)}" else "السيرفر رجّع خطأ ($code): ${body.take(180)}")
                 }
                 val json = runCatching { JSONObject(body) }.getOrNull()
                 val cuda = json?.optBoolean("cuda", false) ?: false
                 val gpus = json?.optInt("gpus", if (cuda) 1 else 0) ?: 0
                 return@withContext when {
-                    gpus >= 2 -> "متصل • ${gpus}× GPU • ${rttMs}ms"
-                    cuda -> "متصل • GPU جاهز • ${rttMs}ms"
-                    else -> "متصل • ${rttMs}ms"
+                    gpus >= 2 -> if (useEnglish) "Connected • ${gpus}× GPU • ${rttMs}ms" else "متصل • ${gpus}× GPU • ${rttMs}ms"
+                    cuda -> if (useEnglish) "Connected • GPU ready • ${rttMs}ms" else "متصل • GPU جاهز • ${rttMs}ms"
+                    else -> if (useEnglish) "Connected • ${rttMs}ms" else "متصل • ${rttMs}ms"
                 }
             } catch (e: IOException) {
                 lastError = e
@@ -83,7 +92,7 @@ object CloudSeparatorClient {
                 conn.disconnect()
             }
         }
-        throw (lastError ?: IOException("تعذّر الاتصال بالسيرفر."))
+        throw (lastError ?: IOException(if (useEnglish) "Could not reach server." else "تعذّر الاتصال بالسيرفر."))
     }
 
     suspend fun submitJob(
@@ -94,9 +103,9 @@ object CloudSeparatorClient {
     ): String = withContext(Dispatchers.IO) {
         val base = CloudConfig.normalizeServerUrl(config.serverUrl)
         val token = config.apiToken.trim()
-        require(base.startsWith("https://") || base.startsWith("http://")) { "أدخل رابط السيرفر أولاً." }
-        require(token.isNotBlank()) { "أدخل API Token أولاً." }
-        require(audioFile.exists() && audioFile.length() > 0L) { "الملف الصوتي غير موجود." }
+        require(base.startsWith("https://") || base.startsWith("http://")) { if (useEnglish) "Enter server URL first." else "أدخل رابط السيرفر أولاً." }
+        require(token.isNotBlank()) { if (useEnglish) "Enter API Token first." else "أدخل API Token أولاً." }
+        require(audioFile.exists() && audioFile.length() > 0L) { if (useEnglish) "Audio file not found." else "الملف الصوتي غير موجود." }
         submitJobWithRetry(base, token, config, audioFile, uploadFilename, onProgress)
     }
 
@@ -143,7 +152,7 @@ object CloudSeparatorClient {
             } catch (e: IOException) {
                 consecutiveNetErrors++
                 if (consecutiveNetErrors >= 6) throw e
-                onProgress(CloudProgressUpdate(lastGpuProgress, 1, "إعادة الاتصال ($consecutiveNetErrors/6)…"))
+                onProgress(CloudProgressUpdate(lastGpuProgress, 1, if (useEnglish) "Reconnecting ($consecutiveNetErrors/6)…" else "إعادة الاتصال ($consecutiveNetErrors/6)…"))
                 delay(1500L * consecutiveNetErrors)
                 continue
             }
@@ -168,15 +177,15 @@ object CloudSeparatorClient {
             val stepSuffix = if (stepText.isNotBlank()) " • $stepText" else ""
 
             when (status) {
-                "queued" -> onProgress(CloudProgressUpdate(maxOf(lastGpuProgress, 0.25f), 1, "في الطابور…", etaS))
-                "loading_model" -> onProgress(CloudProgressUpdate(maxOf(lastGpuProgress, 0.27f), 1, "تحميل الموديل على GPU…", etaS))
-                "separating" -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, "فصل على GPU$stepSuffix", etaS))
-                "retrying_low_vram" -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, "ضبط ذاكرة GPU تلقائياً…", etaS))
-                "dereverb" -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, "إزالة الصدى$stepSuffix", etaS))
-                "packing" -> onProgress(CloudProgressUpdate(maxOf(lastGpuProgress, 0.77f), 1, "ضغط المسارات بسرعة…", etaS))
+                "queued" -> onProgress(CloudProgressUpdate(maxOf(lastGpuProgress, 0.25f), 1, if (useEnglish) "Queued…" else "في الطابور…", etaS))
+                "loading_model" -> onProgress(CloudProgressUpdate(maxOf(lastGpuProgress, 0.27f), 1, if (useEnglish) "Loading model on GPU…" else "تحميل الموديل على GPU…", etaS))
+                "separating" -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, if (useEnglish) "Separating on GPU$stepSuffix" else "فصل على GPU$stepSuffix", etaS))
+                "retrying_low_vram" -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, if (useEnglish) "Adjusting GPU memory…" else "ضبط ذاكرة GPU تلقائياً…", etaS))
+                "dereverb" -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, if (useEnglish) "Removing reverb$stepSuffix" else "إزالة الصدى$stepSuffix", etaS))
+                "packing" -> onProgress(CloudProgressUpdate(maxOf(lastGpuProgress, 0.77f), 1, if (useEnglish) "Packing stems…" else "ضغط المسارات بسرعة…", etaS))
                 "done" -> {
                     val gpuDoneMs = System.currentTimeMillis()
-                    val label = sizeMb?.let { "تنزيل المسارات (${"%.1f".format(it)} MB)…" } ?: "تنزيل المسارات…"
+                    val label = if (useEnglish) { sizeMb?.let { "Downloading stems (${"%.1f".format(it)} MB)…" } ?: "Downloading stems…" } else { sizeMb?.let { "تنزيل المسارات (${"%.1f".format(it)} MB)…" } ?: "تنزيل المسارات…" }
                     onProgress(CloudProgressUpdate(0.78f, 2, label, null))
                     val bundle = downloadWithRetry(base, token, jobId, workDir, sizeMb, keepModeId, onProgress)
                     val dlDoneMs = System.currentTimeMillis()
@@ -194,12 +203,12 @@ object CloudSeparatorClient {
                         keepModeId = keepModeId
                     )
                 }
-                "failed" -> error(statusJson.optString("error", "فشل الفصل على السيرفر."))
-                else -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, "معالجة ($status)…", etaS))
+                "failed" -> error(statusJson.optString("error", if (useEnglish) "Separation failed on server." else "فشل الفصل على السيرفر."))
+                else -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, if (useEnglish) "Processing ($status)…" else "معالجة ($status)…", etaS))
             }
             delay(1500L)
         }
-        error("انتهى وقت الانتظار على السيرفر.")
+        error(if (useEnglish) "Timed out waiting on server." else "انتهى وقت الانتظار على السيرفر.")
     }
 
     private suspend fun submitJobWithRetry(
@@ -217,12 +226,12 @@ object CloudSeparatorClient {
             } catch (e: IOException) {
                 lastError = e
                 if (attempt < 3) {
-                    onProgress(CloudProgressUpdate(0.04f, 0, "تقطّع الرفع — إعادة المحاولة ($attempt/3)…"))
+                    onProgress(CloudProgressUpdate(0.04f, 0, if (useEnglish) "Upload interrupted — retrying ($attempt/3)…" else "تقطّع الرفع — إعادة المحاولة ($attempt/3)…"))
                     delay(1800L * attempt)
                 }
             }
         }
-        throw (lastError ?: IOException("فشل رفع الملف."))
+        throw (lastError ?: IOException(if (useEnglish) "File upload failed." else "فشل رفع الملف."))
     }
 
     private fun submitJobFixedLength(
@@ -257,7 +266,7 @@ object CloudSeparatorClient {
         val footerBytes = "$crlf--$boundary--$crlf".toByteArray(Charsets.UTF_8)
         val totalContentLength = headerBytes.size.toLong() + audioFile.length() + footerBytes.size.toLong()
 
-        onProgress(CloudProgressUpdate(0.04f, 0, "جاري رفع الملف…"))
+        onProgress(CloudProgressUpdate(0.04f, 0, if (useEnglish) "Uploading file…" else "جاري رفع الملف…"))
         val conn = (URL("$base/jobs").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -296,7 +305,7 @@ object CloudSeparatorClient {
                                 CloudProgressUpdate(
                                     progress = 0.04f + frac * 0.20f,
                                     phaseIndex = 0,
-                                    statusText = "رفع الملف: $pct% (${"%.1f".format(sentBytes / 1048576.0)}/${"%.1f".format(totalBytes / 1048576.0)} MB)",
+                                    statusText = if (useEnglish) "Uploading: $pct% (${"%.1f".format(sentBytes / 1048576.0)}/${"%.1f".format(totalBytes / 1048576.0)} MB)" else "رفع الملف: $pct% (${"%.1f".format(sentBytes / 1048576.0)}/${"%.1f".format(totalBytes / 1048576.0)} MB)",
                                     etaSeconds = etaS
                                 )
                             )
@@ -307,16 +316,16 @@ object CloudSeparatorClient {
                 out.flush()
             }
 
-            onProgress(CloudProgressUpdate(0.24f, 0, "تأكيد المهمة على السيرفر…"))
+            onProgress(CloudProgressUpdate(0.24f, 0, if (useEnglish) "Confirming job on server…" else "تأكيد المهمة على السيرفر…"))
             val code = conn.responseCode
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             if (code !in 200..299) {
                 when (code) {
-                    401 -> error("الـ API Token غير صحيح (401).")
-                    404 -> error("حدّث كود kaggle_server.py أولاً (404).")
-                    413 -> error("الملف أكبر من 120 MB.")
-                    else -> error("فشل بدء المهمة ($code): ${body.take(200)}")
+                    401 -> error(if (useEnglish) "Invalid API Token (401)." else "الـ API Token غير صحيح (401).")
+                    404 -> error(if (useEnglish) "Update kaggle_server.py first (404)." else "حدّث كود kaggle_server.py أولاً (404).")
+                    413 -> error(if (useEnglish) "File exceeds 120 MB limit." else "الملف أكبر من 120 MB.")
+                    else -> error(if (useEnglish) "Failed to start job ($code): ${body.take(200)}" else "فشل بدء المهمة ($code): ${body.take(200)}")
                 }
             }
             return JSONObject(body).getString("job_id")
@@ -330,12 +339,12 @@ object CloudSeparatorClient {
         apiToken: String,
         vocalsFile: File,
         language: String = "auto"
-    ): Pair<String, String> = withContext(Dispatchers.IO) {
+    ): TranscribeResult = withContext(Dispatchers.IO) {
         val base = CloudConfig.normalizeServerUrl(serverUrl)
         val token = apiToken.trim()
-        require(base.startsWith("https://") || base.startsWith("http://")) { "أدخل رابط السيرفر أولاً." }
-        require(token.isNotBlank()) { "أدخل API Token أولاً." }
-        require(vocalsFile.exists() && vocalsFile.length() > 0L) { "ملف الصوت غير موجود." }
+        require(base.startsWith("https://") || base.startsWith("http://")) { if (useEnglish) "Enter server URL first." else "أدخل رابط السيرفر أولاً." }
+        require(token.isNotBlank()) { if (useEnglish) "Enter API Token first." else "أدخل API Token أولاً." }
+        require(vocalsFile.exists() && vocalsFile.length() > 0L) { if (useEnglish) "Vocals file not found." else "ملف الصوت غير موجود." }
 
         val boundary = "----NaqiSrt${UUID.randomUUID().toString().replace("-", "")}"
         val crlf = "\r\n"
@@ -378,9 +387,14 @@ object CloudSeparatorClient {
             val code = conn.responseCode
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            if (code !in 200..299) error("فشل تفريغ الكلمات ($code): ${body.take(180)}")
+            if (code !in 200..299) error(if (useEnglish) "Lyrics transcription failed ($code): ${body.take(180)}" else "فشل استخراج الكلمات ($code): ${body.take(180)}")
             val json = JSONObject(body)
-            json.optString("language", language) to json.optString("srt", "")
+            val linesJson = json.optJSONArray("lines")?.takeIf { it.length() > 0 }?.toString()
+            TranscribeResult(
+                language = json.optString("language", language),
+                srt = json.optString("srt", ""),
+                linesJson = linesJson
+            )
         } finally {
             conn.disconnect()
         }
@@ -402,7 +416,7 @@ object CloudSeparatorClient {
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             if (code !in 200..299) {
-                error("خطأ في متابعة المهمة ($code): ${body.take(180)}")
+                error(if (useEnglish) "Job polling error ($code): ${body.take(180)}" else "خطأ في متابعة المهمة ($code): ${body.take(180)}")
             }
             return JSONObject(body)
         } finally {
@@ -432,12 +446,12 @@ object CloudSeparatorClient {
             } catch (e: IOException) {
                 lastError = e
                 if (attempt < 3) {
-                    onProgress(CloudProgressUpdate(0.78f, 2, "تقطّع التنزيل — إعادة المحاولة ($attempt/3)…"))
+                    onProgress(CloudProgressUpdate(0.78f, 2, if (useEnglish) "Download interrupted — retrying ($attempt/3)…" else "تقطّع التنزيل — إعادة المحاولة ($attempt/3)…"))
                     delay(1800L * attempt)
                 }
             }
         }
-        throw (lastError ?: IOException("فشل تنزيل النتيجة."))
+        throw (lastError ?: IOException(if (useEnglish) "Failed to download result." else "فشل تنزيل النتيجة."))
     }
 
     private fun downloadAndExtract(
@@ -463,7 +477,7 @@ object CloudSeparatorClient {
             }
             if (code !in 200..299) {
                 val errBody = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-                error("فشل تنزيل النتيجة ($code): ${errBody.take(180)}")
+                error(if (useEnglish) "Failed to download result ($code): ${errBody.take(180)}" else "فشل تنزيل النتيجة ($code): ${errBody.take(180)}")
             }
 
             val totalExpected = conn.contentLengthLong.takeIf { it > 0L }
@@ -510,9 +524,9 @@ object CloudSeparatorClient {
                                     val bps = totalDownloaded / elapsedSec
                                     val etaS = if (totalExpected > totalDownloaded && bps > 1024) ((totalExpected - totalDownloaded) / bps).toInt() else null
                                     val msg = if (totalExpected > 0L) {
-                                        "تنزيل المسارات: ${(frac * 100).toInt()}% (${"%.1f".format(totalDownloaded / 1048576.0)}/${"%.1f".format(totalExpected / 1048576.0)} MB)"
+                                        if (useEnglish) "Downloading stems: ${(frac * 100).toInt()}% (${"%.1f".format(totalDownloaded / 1048576.0)}/${"%.1f".format(totalExpected / 1048576.0)} MB)" else "تنزيل المسارات: ${(frac * 100).toInt()}% (${"%.1f".format(totalDownloaded / 1048576.0)}/${"%.1f".format(totalExpected / 1048576.0)} MB)"
                                     } else {
-                                        "تنزيل $stemKey: ${"%.1f".format(totalDownloaded / 1048576.0)} MB…"
+                                        if (useEnglish) "Downloading $stemKey: ${"%.1f".format(totalDownloaded / 1048576.0)} MB…" else "تنزيل $stemKey: ${"%.1f".format(totalDownloaded / 1048576.0)} MB…"
                                     }
                                     onProgress(CloudProgressUpdate(0.78f + frac * 0.14f, 2, msg, etaS))
                                 }
@@ -528,7 +542,7 @@ object CloudSeparatorClient {
                 }
             }
 
-            onProgress(CloudProgressUpdate(0.92f, 3, "اكتمل التنزيل — تجهيز المسارات…", null))
+            onProgress(CloudProgressUpdate(0.92f, 3, if (useEnglish) "Download complete — preparing stems…" else "اكتمل التنزيل — تجهيز المسارات…", null))
             val vOut = vocalsFile
             val iOut = instFile ?: extraStems["other"]
             val hasRequested = when (keepModeId) {
@@ -536,7 +550,7 @@ object CloudSeparatorClient {
                 CloudKeepMode.INSTRUMENTAL.id -> iOut != null
                 else -> (vOut != null && iOut != null) || (vOut != null || iOut != null)
             }
-            check(hasRequested) { "الرد لا يحتوي على المسار المطلوب." }
+            check(hasRequested) { if (useEnglish) "Response is missing the requested stem." else "الرد لا يحتوي على المسار المطلوب." }
             return DownloadedBundle(vOut, iOut, extraStems)
         } finally {
             conn.disconnect()

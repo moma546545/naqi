@@ -26,6 +26,7 @@ import com.naqistudio.app.R
 import com.naqistudio.app.core.audio.AudioDecodeHelper
 import com.naqistudio.app.core.audio.AudioGainUtils
 import com.naqistudio.app.core.audio.MediaDecoder
+import com.naqistudio.app.data.AppSettingsStore
 import com.naqistudio.app.data.ProjectStore
 import com.naqistudio.app.data.StudioProject
 import com.naqistudio.app.ml.vad.GapDetectionMode
@@ -45,14 +46,18 @@ class JobWatchWorker(
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
 
+    private var isEn: Boolean = false
+
     override suspend fun doWork(): Result {
+        isEn = AppSettingsStore(applicationContext).load().isEnglish
+        CloudSeparatorClient.useEnglish = isEn
         val jobStore = ActiveJobStore(applicationContext)
         val active = jobStore.load() ?: return Result.success()
         val cfg = CloudConfigStore(applicationContext).load()
         if (!cfg.isConfigured || cfg.apiToken.isBlank()) return Result.failure()
 
         ensureChannel()
-        runCatching { setForeground(createForegroundInfo(active.title, 28, "جاري المتابعة في الخلفية…")) }
+        runCatching { setForeground(createForegroundInfo(active.title, 28, if (isEn) "Resuming in background…" else "جاري المتابعة في الخلفية…")) }
 
         val workDir = File(active.workDirPath).apply { mkdirs() }
         val vocWav = File(workDir, "vocals.wav")
@@ -83,7 +88,7 @@ class JobWatchWorker(
                 return Result.success()
             }
 
-            runCatching { setForeground(createForegroundInfo(active.title, 94, "تجهيز المسارات…")) }
+            runCatching { setForeground(createForegroundInfo(active.title, 94, if (isEn) "Preparing stems…" else "تجهيز المسارات…")) }
 
             val extraWavs = linkedMapOf<String, String>()
             val extraMp3s = linkedMapOf<String, String>()
@@ -176,9 +181,9 @@ class JobWatchWorker(
 
     private fun ensureChannel() {
         val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channel = NotificationChannel(CHANNEL_ID, "مهام الفصل", NotificationManager.IMPORTANCE_LOW)
+        val channel = NotificationChannel(CHANNEL_ID, if (isEn) "Separation Jobs" else "مهام الفصل", NotificationManager.IMPORTANCE_LOW)
         manager.createNotificationChannel(channel)
-        val doneChannel = NotificationChannel(DONE_CHANNEL_ID, "اكتمال الفصل", NotificationManager.IMPORTANCE_DEFAULT)
+        val doneChannel = NotificationChannel(DONE_CHANNEL_ID, if (isEn) "Separation Complete" else "اكتمال الفصل", NotificationManager.IMPORTANCE_DEFAULT)
         manager.createNotificationChannel(doneChannel)
     }
 
@@ -196,13 +201,13 @@ class JobWatchWorker(
 
         val notif = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_naqi)
-            .setContentTitle("نقي • $title ($progressPct%)")
+            .setContentTitle(if (isEn) "Naqi • $title ($progressPct%)" else "نقي • $title ($progressPct%)")
             .setContentText(statusText)
             .setProgress(100, progressPct, false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)
-            .addAction(0, "إلغاء", cancelIntent)
+            .addAction(0, if (isEn) "Cancel" else "إلغاء", cancelIntent)
             .build()
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -233,8 +238,8 @@ class JobWatchWorker(
 
         val notification = NotificationCompat.Builder(applicationContext, DONE_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_naqi)
-            .setContentTitle("تم فصل «$title»")
-            .setContentText("اضغط لفتح المشروع في الاستوديو")
+            .setContentTitle(if (isEn) "Separated \"$title\"" else "تم فصل «$title»")
+            .setContentText(if (isEn) "Tap to open project in Studio" else "اضغط لفتح المشروع في الاستوديو")
             .setContentIntent(pending)
             .setAutoCancel(true)
             .build()

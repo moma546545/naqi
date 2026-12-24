@@ -15,7 +15,9 @@ enum class ExportProfile(
     val masterTarget: MasterTarget,
     val eqSettings: EqSettings,
     val enableAutoDuck: Boolean,
-    val muteVocalsForKaraoke: Boolean = false
+    val muteVocalsForKaraoke: Boolean = false,
+    val labelEn: String = label,
+    val hintEn: String = hint
 ) {
     REELS(
         id = "reels",
@@ -25,7 +27,9 @@ enum class ExportProfile(
         enableMastering = true,
         masterTarget = MasterTarget.YOUTUBE,
         eqSettings = EqSettings(bassDb = 1.0f, midDb = 0.5f, airDb = 1.5f),
-        enableAutoDuck = true
+        enableAutoDuck = true,
+        labelEn = "Reels / TikTok",
+        hintEn = "M4A 192k • -14 LUFS"
     ),
     PODCAST(
         id = "podcast",
@@ -35,7 +39,9 @@ enum class ExportProfile(
         enableMastering = true,
         masterTarget = MasterTarget.PODCAST,
         eqSettings = EqSettings(bassDb = -1.0f, midDb = 2.0f, airDb = 1.5f),
-        enableAutoDuck = true
+        enableAutoDuck = true,
+        labelEn = "Clean Podcast",
+        hintEn = "M4A 192k • -16 LUFS • Duck"
     ),
     KARAOKE(
         id = "karaoke",
@@ -46,7 +52,9 @@ enum class ExportProfile(
         masterTarget = MasterTarget.YOUTUBE,
         eqSettings = EqSettings(),
         enableAutoDuck = false,
-        muteVocalsForKaraoke = true
+        muteVocalsForKaraoke = true,
+        labelEn = "Clean Karaoke",
+        hintEn = "WAV 24 • Music only"
     ),
     WHATSAPP(
         id = "whatsapp",
@@ -56,8 +64,13 @@ enum class ExportProfile(
         enableMastering = true,
         masterTarget = MasterTarget.YOUTUBE,
         eqSettings = EqSettings(),
-        enableAutoDuck = false
+        enableAutoDuck = false,
+        labelEn = "WhatsApp Light",
+        hintEn = "OPUS 96k • Smallest"
     );
+
+    fun displayLabel(isEn: Boolean): String = if (isEn) labelEn else label
+    fun displayHint(isEn: Boolean): String = if (isEn) hintEn else hint
 
     companion object {
         fun semitonesToPitchRatio(semitones: Int): Float =

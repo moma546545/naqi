@@ -63,7 +63,8 @@ object AppUpdater {
     suspend fun checkLatestRelease(
         repo: String,
         currentVersionName: String,
-        currentBuildNumber: Int
+        currentBuildNumber: Int,
+        isEn: Boolean = false
     ): AppReleaseInfo? = withContext(Dispatchers.IO) {
         val apiUrl = "https://api.github.com/repos/$repo/releases/latest"
         val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
@@ -77,13 +78,13 @@ object AppUpdater {
         try {
             val code = conn.responseCode
             if (code == 404) {
-                error("لا يوجد إصدار منشور بعد (أو الريبو Private)")
+                error(if (isEn) "No published release yet (or repo is private)" else "لا يوجد إصدار منشور بعد (أو الريبو Private)")
             }
             if (code == 403) {
-                error("تجاوز حد طلبات GitHub — جرّب بعد شوية")
+                error(if (isEn) "GitHub rate limit reached — try again shortly" else "تجاوز حد طلبات GitHub — جرّب بعد شوية")
             }
             if (code !in 200..299) {
-                error("خطأ من GitHub ($code)")
+                error(if (isEn) "GitHub error ($code)" else "خطأ من GitHub ($code)")
             }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val json = JSONObject(body)
@@ -120,6 +121,7 @@ object AppUpdater {
     suspend fun downloadApk(
         context: Context,
         release: AppReleaseInfo,
+        isEn: Boolean = false,
         onProgress: (Float) -> Unit
     ): File = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
@@ -135,7 +137,7 @@ object AppUpdater {
         }
         try {
             if (conn.responseCode !in 200..299) {
-                error("فشل تنزيل التحديث (${conn.responseCode})")
+                error(if (isEn) "Update download failed (${conn.responseCode})" else "فشل تنزيل التحديث (${conn.responseCode})")
             }
             val total = conn.contentLengthLong.takeIf { it > 0L } ?: release.sizeBytes
             var done = 0L

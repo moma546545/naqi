@@ -1028,13 +1028,54 @@ def _decode_for_whisper(audio_path: Path) -> np.ndarray:
     return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
+def _preload_cuda12_libs() -> bool:
+    """PyTorch 2.11+cu130 ships CUDA 13, while faster-whisper/ctranslate2 needs libcublas.so.12.
+    Installs nvidia-cublas-cu12 + nvidia-cudnn-cu12 if missing and preloads them via RTLD_GLOBAL.
+    """
+    import ctypes
+    import glob
+    import site
+
+    def _try_load() -> bool:
+        try:
+            ctypes.CDLL("libcublas.so.12")
+            return True
+        except OSError:
+            pass
+        roots = list(site.getsitepackages()) + [site.getusersitepackages()]
+        loaded_cublas = False
+        for root in roots:
+            for pattern in (
+                os.path.join(root, "nvidia", "cublas", "lib", "libcublasLt.so.12*"),
+                os.path.join(root, "nvidia", "cublas", "lib", "libcublas.so.12*"),
+                os.path.join(root, "nvidia", "cudnn", "lib", "libcudnn*.so.9*"),
+            ):
+                for so in sorted(glob.glob(pattern)):
+                    try:
+                        ctypes.CDLL(so, mode=ctypes.RTLD_GLOBAL)
+                        if "libcublas.so.12" in so:
+                            loaded_cublas = True
+                    except OSError:
+                        pass
+        return loaded_cublas
+
+    if _try_load():
+        return True
+    try:
+        subprocess.run(["pip", "install", "-q", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"], check=True)
+    except Exception as exc:
+        print(f"[WHISPER] Could not install cu12 libs: {exc}", flush=True)
+        return False
+    return _try_load()
+
+
 @app.post("/transcribe")
 async def transcribe_audio(
     file: UploadFile = File(...),
     language: str = Form("auto"),
     authorization: str | None = Header(default=None),
 ):
-    """On-demand Arabic/English lyrics & SRT transcription via lazy-loaded faster-whisper (T4 FP16)."""
+    """On-demand Arabic/English lyrics & SRT transcription via lazy-loaded faster-whisper (T4 FP16 + CPU fallback)."""
     verify_token(authorization)
     tmp_dir = JOBS_DIR / f"tr_{uuid.uuid4().hex[:8]}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -1054,31 +1095,78 @@ async def transcribe_audio(
         if in_path.stat().st_size == 0:
             raise HTTPException(status_code=400, detail="Empty audio file.")
 
+        lang_arg = None if language.strip().lower() in ("", "auto") else language.strip().lower()
+        audio_np = _decode_for_whisper(in_path)
+        if audio_np.size == 0:
+            return {"language": lang_arg or "auto", "srt": "", "lines": []}
+
         global _whisper_model
         with _whisper_lock:
             if _whisper_model is None:
                 print("[WHISPER] Lazy-installing faster-whisper...", flush=True)
                 subprocess.run(["pip", "install", "-q", "faster-whisper>=1.1"], check=True)
+                use_cuda = bool(cuda_ok and _preload_cuda12_libs())
                 from faster_whisper import WhisperModel  # type: ignore
 
-                device = "cuda" if cuda_ok else "cpu"
-                compute = "float16" if cuda_ok else "int8"
+                device = "cuda" if use_cuda else "cpu"
+                compute = "float16" if use_cuda else "int8"
+                print(f"[WHISPER] Loading large-v3-turbo on {device} ({compute})...", flush=True)
                 _whisper_model = WhisperModel("large-v3-turbo", device=device, compute_type=compute)
 
-            lang_arg = None if language.strip().lower() in ("", "auto") else language.strip().lower()
-            audio_np = _decode_for_whisper(in_path)
-            if audio_np.size == 0:
-                return {"language": lang_arg or "auto", "srt": ""}
-            segments_gen, info = _whisper_model.transcribe(
-                audio_np, language=lang_arg, vad_filter=True, beam_size=4
-            )
+            def _run_model(model, use_words: bool = True):
+                try:
+                    gen, inf = model.transcribe(
+                        audio_np,
+                        language=lang_arg,
+                        vad_filter=True,
+                        beam_size=4,
+                        word_timestamps=use_words,
+                    )
+                except TypeError:
+                    gen, inf = model.transcribe(audio_np, language=lang_arg, vad_filter=True, beam_size=4)
+                return list(gen), inf
+
+            try:
+                segs, info = _run_model(_whisper_model, use_words=True)
+            except RuntimeError as exc:
+                low = str(exc).lower()
+                if any(tok in low for tok in ("libcublas", "libcudnn", "cuda", "cudnn")):
+                    print(f"[WHISPER] CUDA runtime failed ({exc}); falling back to CPU int8...", flush=True)
+                    from faster_whisper import WhisperModel  # type: ignore
+
+                    _whisper_model = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8")
+                    segs, info = _run_model(_whisper_model, use_words=True)
+                else:
+                    raise
+
             srt_lines: list[str] = []
-            for idx, seg in enumerate(segments_gen, start=1):
+            lines_payload: list[dict] = []
+            cue_idx = 0
+            for seg in segs:
                 txt = seg.text.strip()
                 if not txt:
                     continue
-                srt_lines.append(f"{idx}\n{_format_srt_ts(seg.start)} --> {_format_srt_ts(seg.end)}\n{txt}\n")
-        return {"language": getattr(info, "language", lang_arg or "auto"), "srt": "\n".join(srt_lines)}
+                cue_idx += 1
+                s_ms = max(0, int(round(float(seg.start) * 1000.0)))
+                e_ms = max(s_ms + 200, int(round(float(seg.end) * 1000.0)))
+                srt_lines.append(f"{cue_idx}\n{_format_srt_ts(seg.start)} --> {_format_srt_ts(seg.end)}\n{txt}\n")
+                word_items: list[dict] = []
+                raw_words = getattr(seg, "words", None) or []
+                for rw in raw_words:
+                    wtxt = (getattr(rw, "word", "") or "").strip()
+                    if not wtxt:
+                        continue
+                    ws = max(s_ms, int(round(float(getattr(rw, "start", seg.start)) * 1000.0)))
+                    we = max(ws + 40, int(round(float(getattr(rw, "end", seg.end)) * 1000.0)))
+                    word_items.append({"w": wtxt, "s": ws, "e": we})
+                if word_items:
+                    e_ms = max(e_ms, word_items[-1]["e"])
+                lines_payload.append({"s": s_ms, "e": e_ms, "t": txt, "w": word_items})
+        return {
+            "language": getattr(info, "language", lang_arg or "auto"),
+            "srt": "\n".join(srt_lines),
+            "lines": lines_payload,
+        }
     finally:
         cleanup_job_dir(tmp_dir)
 

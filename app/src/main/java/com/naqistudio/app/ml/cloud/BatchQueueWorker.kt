@@ -27,6 +27,7 @@ import com.naqistudio.app.core.audio.AacM4aExporter
 import com.naqistudio.app.core.audio.AudioDecodeHelper
 import com.naqistudio.app.core.audio.MediaDecoder
 import com.naqistudio.app.core.audio.PublicExporter
+import com.naqistudio.app.data.AppSettingsStore
 import com.naqistudio.app.data.ProjectStore
 import com.naqistudio.app.data.StudioProject
 import com.naqistudio.app.ml.vad.GapDetectionMode
@@ -54,7 +55,11 @@ class BatchQueueWorker(
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
 
+    private var isEn: Boolean = false
+
     override suspend fun doWork(): Result {
+        isEn = AppSettingsStore(applicationContext).load().isEnglish
+        CloudSeparatorClient.useEnglish = isEn
         val snapshot0 = BatchQueueStore.load(applicationContext) ?: return Result.success()
         if (snapshot0.items.isEmpty()) return Result.success()
 
@@ -63,7 +68,7 @@ class BatchQueueWorker(
         val serverUrl = snapshot0.serverUrl.ifBlank { liveCfg.serverUrl }.trim()
         if (serverUrl.isBlank() || apiToken.isBlank()) {
             BatchQueueStore.update(applicationContext) {
-                it.copy(isActive = false, finishedAtMs = System.currentTimeMillis(), summaryText = "تحقق من رابط السيرفر والـ Token")
+                it.copy(isActive = false, finishedAtMs = System.currentTimeMillis(), summaryText = if (isEn) "Check server URL and API Token" else "تحقق من رابط السيرفر والـ Token")
             }
             return Result.failure()
         }
@@ -92,9 +97,9 @@ class BatchQueueWorker(
         runCatching {
             setForeground(
                 createForegroundInfo(
-                    title = if (isBatch) "نقي • تجهيز الدفعة ($total)" else "نقي • ${snapshot0.items.first().displayName}",
+                    title = if (isBatch) { if (isEn) "Naqi • Preparing batch ($total)" else "نقي • تجهيز الدفعة ($total)" } else { if (isEn) "Naqi • ${snapshot0.items.first().displayName}" else "نقي • ${snapshot0.items.first().displayName}" },
                     progressPct = 1,
-                    statusText = "جاري البدء…"
+                    statusText = if (isEn) "Starting…" else "جاري البدء…"
                 )
             )
         }
@@ -116,7 +121,7 @@ class BatchQueueWorker(
                 BatchQueueStore.update(applicationContext) { snap ->
                     val list = snap.items.toMutableList()
                     if (idx in list.indices) {
-                        list[idx] = list[idx].copy(status = QueueItemStatus.RUNNING, error = null, statusText = "تجهيز الملف…")
+                        list[idx] = list[idx].copy(status = QueueItemStatus.RUNNING, error = null, statusText = if (isEn) "Preparing file…" else "تجهيز الملف…")
                     }
                     snap.copy(items = list, currentIndex = idx, isActive = true)
                 }
@@ -140,7 +145,7 @@ class BatchQueueWorker(
                     if (now - lastNotifMs >= 1000L) {
                         lastNotifMs = now
                         val overallPct = (((idx + p) / total) * 100f).toInt().coerceIn(0, 99)
-                        val title = if (isBatch) "نقي • ${idx + 1}/$total • ${item.displayName}" else "نقي • ${item.displayName}"
+                        val title = if (isBatch) { if (isEn) "Naqi • ${idx + 1}/$total • ${item.displayName}" else "نقي • ${idx + 1}/$total • ${item.displayName}" } else { if (isEn) "Naqi • ${item.displayName}" else "نقي • ${item.displayName}" }
                         runCatching { setForegroundAsync(createForegroundInfo(title, overallPct, upd.statusText)) }
                     }
                 }
@@ -226,7 +231,7 @@ class BatchQueueWorker(
                     val instWav = File(workDir, "instrumental.wav")
                     val extraWavs = linkedMapOf<String, String>()
                     if (!isBatch) {
-                        report(CloudProgressUpdate(0.93f, 3, "تجهيز المسارات للتشغيل…"))
+                        report(CloudProgressUpdate(0.93f, 3, if (isEn) "Preparing stems for playback…" else "تجهيز المسارات للتشغيل…"))
                         coroutineScope {
                             val vDef = vocRaw?.let { raw ->
                                 async(Dispatchers.IO) {
@@ -313,11 +318,11 @@ class BatchQueueWorker(
                     val totalMs = (System.currentTimeMillis() - itemStartMs).coerceAtLeast(1L)
                     val gpuSec = res.serverGpuSeconds?.toInt() ?: (res.gpuWaitMs / 1000L).toInt()
                     val summary = buildString {
-                        append("تم في ${totalMs / 1000}ث")
-                        if (uploadMs > 0L) append(" • رفع ${uploadMs / 1000}ث")
-                        append(" • GPU ${gpuSec}ث")
-                        append(" • تحميل ${res.downloadMs / 1000}ث")
-                        append(" • فك ${decodeMs / 1000}ث")
+                        append(if (isEn) "Done in ${totalMs / 1000}s" else "تم في ${totalMs / 1000}ث")
+                        if (uploadMs > 0L) append(if (isEn) " • up ${uploadMs / 1000}s" else " • رفع ${uploadMs / 1000}ث")
+                        append(if (isEn) " • GPU ${gpuSec}s" else " • GPU ${gpuSec}ث")
+                        append(if (isEn) " • dl ${res.downloadMs / 1000}s" else " • تحميل ${res.downloadMs / 1000}ث")
+                        append(if (isEn) " • dec ${decodeMs / 1000}s" else " • فك ${decodeMs / 1000}ث")
                         if (savedFolderLabel != null) append(" • $savedFolderLabel")
                     }
                     lastSingleSummary = summary
@@ -328,7 +333,7 @@ class BatchQueueWorker(
                             list[idx] = list[idx].copy(
                                 status = QueueItemStatus.DONE,
                                 progress = 1f,
-                                statusText = if (savedCount > 0) "محفوظة ($savedCount)" else "تمت",
+                                statusText = if (savedCount > 0) { if (isEn) "Saved ($savedCount)" else "محفوظة ($savedCount)" } else { if (isEn) "Done" else "تمت" },
                                 projectId = projId,
                                 savedFilesCount = savedCount
                             )
@@ -345,13 +350,13 @@ class BatchQueueWorker(
                             list[idx] = list[idx].copy(
                                 status = QueueItemStatus.FAILED,
                                 error = t.localizedMessage ?: t.javaClass.simpleName,
-                                statusText = "فشلت: ${t.localizedMessage ?: "خطأ"}"
+                                statusText = if (isEn) "Failed: ${t.localizedMessage ?: "Error"}" else "فشلت: ${t.localizedMessage ?: "خطأ"}"
                             )
                         }
                         snap.copy(items = list)
                     }
                     if (!isBatch) {
-                        val errMsg = "فشل الفصل: ${t.localizedMessage ?: t.javaClass.simpleName}"
+                        val errMsg = if (isEn) "Separation failed: ${t.localizedMessage ?: t.javaClass.simpleName}" else "فشل الفصل: ${t.localizedMessage ?: t.javaClass.simpleName}"
                         BatchQueueStore.update(applicationContext) {
                             it.copy(isActive = false, finishedAtMs = System.currentTimeMillis(), summaryText = errMsg)
                         }
@@ -364,19 +369,19 @@ class BatchQueueWorker(
             val doneSnap = BatchQueueStore.update(applicationContext) { snap ->
                 val doneC = snap.items.count { it.status == QueueItemStatus.DONE }
                 val finalMsg = if (isBatch) {
-                    val savedTxt = if (snap.autoSaveToDevice && totalSavedFiles > 0) " • تم حفظ $totalSavedFiles ملف في Music/${snap.folderName}" else ""
-                    "اكتملت الدفعة: $doneC/${snap.items.size}$savedTxt"
+                    val savedTxt = if (snap.autoSaveToDevice && totalSavedFiles > 0) { if (isEn) " • Saved $totalSavedFiles files to Music/${snap.folderName}" else " • تم حفظ $totalSavedFiles ملف في Music/${snap.folderName}" } else ""
+                    if (isEn) "Batch complete: $doneC/${snap.items.size}$savedTxt" else "اكتملت الدفعة: $doneC/${snap.items.size}$savedTxt"
                 } else {
-                    lastSingleSummary ?: "اكتمل الفصل"
+                    lastSingleSummary ?: if (isEn) "Separation complete" else "اكتمل الفصل"
                 }
                 snap.copy(isActive = false, finishedAtMs = System.currentTimeMillis(), summaryText = finalMsg)
             }
             val finalTitle = if (isBatch) {
-                "اكتملت الدفعة (${doneSnap?.doneCount ?: 0}/$total)"
+                if (isEn) "Batch complete (${doneSnap?.doneCount ?: 0}/$total)" else "اكتملت الدفعة (${doneSnap?.doneCount ?: 0}/$total)"
             } else {
-                "تم فصل «${snapshot0.items.first().displayName}»"
+                if (isEn) "Separated \"${snapshot0.items.first().displayName}\"" else "تم فصل «${snapshot0.items.first().displayName}»"
             }
-            val finalBody = doneSnap?.summaryText ?: "اضغط لفتح نقي ستوديو"
+            val finalBody = doneSnap?.summaryText ?: if (isEn) "Tap to open Naqi Studio" else "اضغط لفتح نقي ستوديو"
             postDoneNotification(if (isBatch) null else lastProjectOpened, finalTitle, finalBody, isBatch = isBatch)
             Result.success()
         } catch (_: CancellationException) {
@@ -384,7 +389,7 @@ class BatchQueueWorker(
                 runCatching { CloudSeparatorClient.cancelJob(cfg.serverUrl, cfg.apiToken, jid) }
             }
             BatchQueueStore.update(applicationContext) {
-                it.copy(isActive = false, finishedAtMs = System.currentTimeMillis(), summaryText = "تم إلغاء المهمة")
+                it.copy(isActive = false, finishedAtMs = System.currentTimeMillis(), summaryText = if (isEn) "Job cancelled" else "تم إلغاء المهمة")
             }
             Result.success()
         }
@@ -406,19 +411,19 @@ class BatchQueueWorker(
         val stem = safeStem(item.displayName)
 
         if (!item.hasVideoTrack && !isTrimmed && (alreadyCompact || wantsLossless)) {
-            onProgress(CloudProgressUpdate(0.02f, 0, "تجهيز الملف للرفع السريع…"))
+            onProgress(CloudProgressUpdate(0.02f, 0, if (isEn) "Preparing file for fast upload…" else "تجهيز الملف للرفع السريع…"))
             val copied = File(workDir, "source_upload.$ext")
             withContext(Dispatchers.IO) {
                 applicationContext.contentResolver.openInputStream(uri)?.use { src ->
                     copied.outputStream().use { dst -> src.copyTo(dst, 256 * 1024) }
-                } ?: error("تعذّر قراءة الملف.")
+                } ?: error(if (isEn) "Could not read file." else "تعذّر قراءة الملف.")
             }
             val copiedMb = copied.length() / 1048576.0
             val compressLossy = !wantsLossless && alreadyCompact && copiedMb > 7.5 && ext != "opus" && ext != "ogg"
             val compressLossless = !wantsLossless && !alreadyCompact && copiedMb > 14.0
             if (compressLossy || compressLossless) {
                 val targetBr = if (compressLossy) 160_000 else 224_000
-                onProgress(CloudProgressUpdate(0.03f, 0, "ضغط ذكي للرفع السريع (${"%.0f".format(copiedMb)} MB)…"))
+                onProgress(CloudProgressUpdate(0.03f, 0, if (isEn) "Compressing for fast upload (${"%.0f".format(copiedMb)} MB)…" else "ضغط ذكي للرفع السريع (${"%.0f".format(copiedMb)} MB)…"))
                 val fastM4a = runCatching {
                     val tmpWav = File(workDir, "_up_tmp.wav")
                     MediaDecoder.decodeToPcm16WavDirect(applicationContext, Uri.fromFile(copied), tmpWav)
@@ -444,10 +449,10 @@ class BatchQueueWorker(
             trimStartMs = item.trimStartMs,
             trimEndMs = item.trimEndMs
         ) { p ->
-            onProgress(CloudProgressUpdate(0.01f + p * 0.02f, 0, "تجهيز الصوت: ${(p * 100).toInt()}%"))
+            onProgress(CloudProgressUpdate(0.01f + p * 0.02f, 0, if (isEn) "Preparing audio: ${(p * 100).toInt()}%" else "تجهيز الصوت: ${(p * 100).toInt()}%"))
         }
         if (!wantsLossless && decoded.totalFrames > 0L) {
-            onProgress(CloudProgressUpdate(0.035f, 0, "ضغط ذكي للرفع السريع…"))
+            onProgress(CloudProgressUpdate(0.035f, 0, if (isEn) "Compressing for fast upload…" else "ضغط ذكي للرفع السريع…"))
             val outM4a = File(workDir, "_upload_fast.m4a")
             val ok = runCatching { AacM4aExporter.exportFromWav(targetWav, outM4a, bitrateBps = 192_000) }.isSuccess
             if (ok && outM4a.exists() && outM4a.length() < targetWav.length()) {
@@ -464,8 +469,8 @@ class BatchQueueWorker(
 
     private fun ensureChannels() {
         val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.createNotificationChannel(NotificationChannel(CHANNEL_PROGRESS, "تقدّم الفصل في الخلفية", NotificationManager.IMPORTANCE_LOW))
-        manager.createNotificationChannel(NotificationChannel(CHANNEL_DONE, "اكتمال الفصل", NotificationManager.IMPORTANCE_DEFAULT))
+        manager.createNotificationChannel(NotificationChannel(CHANNEL_PROGRESS, if (isEn) "Background Separation Progress" else "تقدّم الفصل في الخلفية", NotificationManager.IMPORTANCE_LOW))
+        manager.createNotificationChannel(NotificationChannel(CHANNEL_DONE, if (isEn) "Separation Complete" else "اكتمال الفصل", NotificationManager.IMPORTANCE_DEFAULT))
     }
 
     private fun createForegroundInfo(title: String, progressPct: Int, statusText: String): ForegroundInfo {
@@ -487,7 +492,7 @@ class BatchQueueWorker(
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)
-            .addAction(0, "إلغاء", cancelIntent)
+            .addAction(0, if (isEn) "Cancel" else "إلغاء", cancelIntent)
             .build()
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(PROGRESS_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)

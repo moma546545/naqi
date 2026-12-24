@@ -70,6 +70,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         vm.refreshProjectsAndStorage()
+        vm.checkForAppUpdateIfNeeded()
     }
 
     override fun onStop() {
@@ -118,7 +119,10 @@ class MainActivity : ComponentActivity() {
         val scanner = GmsBarcodeScanning.getClient(this, options)
         scanner.startScan()
             .addOnSuccessListener { barcode -> vm.onQrScanned(barcode.rawValue.orEmpty()) }
-            .addOnFailureListener { e -> vm.notifyQrError("تعذّر مسح الـ QR: ${e.localizedMessage}") }
+            .addOnFailureListener { e ->
+                val msg = if (vm.appSettings.isEnglish) "QR scan failed: ${e.localizedMessage}" else "تعذّر مسح الـ QR: ${e.localizedMessage}"
+                vm.notifyQrError(msg)
+            }
     }
 
     private fun shareLastExport() {
@@ -128,6 +132,6 @@ class MainActivity : ComponentActivity() {
             putExtra(Intent.EXTRA_STREAM, res.uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(shareIntent, "مشاركة"))
+        startActivity(Intent.createChooser(shareIntent, if (vm.appSettings.isEnglish) "Share" else "مشاركة"))
     }
 }
