@@ -105,7 +105,7 @@ dependencies {
     implementation(libs.androidx.media3.transformer)
     implementation(libs.androidx.work.runtime)
     implementation(libs.play.services.code.scanner)
-        implementation("androidx.fragment:fragment-ktx:1.8.6")
+    implementation("androidx.fragment:fragment-ktx:1.8.6")
 
     testImplementation(libs.junit)
     debugImplementation(libs.androidx.compose.ui.tooling)

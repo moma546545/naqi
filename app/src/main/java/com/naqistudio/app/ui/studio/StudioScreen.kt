@@ -34,13 +34,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Equalizer
+import androidx.compose.material.icons.outlined.Forward10
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Replay10
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Subtitles
@@ -50,6 +54,7 @@ import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -68,9 +73,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -146,6 +157,8 @@ fun StudioScreen(
     eqSettings: EqSettings = EqSettings(),
     autoDuckEnabled: Boolean = false,
     isTranscribing: Boolean = false,
+    isPreparingOriginal: Boolean = false,
+    originalPrepError: String? = null,
     loopStartMs: Long? = null,
     loopEndMs: Long? = null,
     canUndo: Boolean,
@@ -223,8 +236,14 @@ fun StudioScreen(
     val stats = GapRemoverEngine.computeStats(segments, gapConfig.speedUpFactor)
     val needsVideoSync = GapRemoverEngine.requiresVideoReencode(segments, mixerState.tempo, mixerState.pitch)
     val hasGaps = stats.gapCount > 0
+    val lyricCues = remember(project.transcriptSrt) { parseSrtCues(project.transcriptSrt) }
+    val activeCueIndex = remember(lyricCues, positionMs) {
+        lyricCues.indexOfFirst { positionMs in it.startMs..it.endMs }
+            .takeIf { it >= 0 }
+            ?: lyricCues.indexOfLast { it.startMs <= positionMs }
+    }
 
-    var openSheet by rememberSaveable { mutableStateOf<String?>(null) } // "gaps" | "zoom" | "master" | "speed" | "export"
+    var openSheet by rememberSaveable { mutableStateOf<String?>(null) } // "gaps" | "zoom" | "lyrics" | "master" | "speed" | "export"
 
     Box(
         modifier = Modifier
@@ -360,12 +379,44 @@ fun StudioScreen(
                     )
                         }
                     } else {
+                        val statusHint = when {
+                            isPreparingOriginal && !project.isJumpcutOnly -> if (s.isEn) "Preparing A/B…" else "جاري تجهيز A/B…"
+                            originalPrepError != null && !project.isJumpcutOnly -> if (s.isEn) "Original unavailable" else originalPrepError
+                            else -> ""
+                        }
                         Text(
-                            if (project.originalWavPath == null && !project.isJumpcutOnly) "جاري تجهيز A/B…" else "",
-                            style = MaterialTheme.typography.bodySmall
+                            statusHint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (originalPrepError != null) StemDrums else InkMuted,
+                            maxLines = 1
                         )
                     }
                     Text(formatShortMs(durationMs), style = MonoReadoutStyle)
+                }
+                if (lyricCues.isNotEmpty() && activeCueIndex >= 0) {
+                    val cue = lyricCues[activeCueIndex]
+                    Surface(
+                        onClick = { openSheet = "lyrics" },
+                        color = StemMusic.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Outlined.Subtitles, null, tint = StemMusic, modifier = Modifier.size(15.dp))
+                            Text(
+                                cue.text,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = InkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -509,52 +560,69 @@ fun StudioScreen(
                             }
                         )
                     } else {
-                        Spacer(Modifier.width(120.dp))
+                        Spacer(Modifier.width(108.dp))
                     }
 
-                    // Giant white circular Play/Pause disc
+                    // -10s • Play/Pause • +10s
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(GlassSoft)
+                                .border(1.dp, GlassStroke, CircleShape)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSeekMs((positionMs - 10_000L).coerceAtLeast(0L))
+                                },
+                            contentAlignment = Alignment.Center
+                        ) { Icon(Icons.Outlined.Replay10, "رجوع 10 ثواني", tint = InkPrimary, modifier = Modifier.size(20.dp)) }
+
+                        Box(
+                            modifier = Modifier
+                                .size(60.dp)
+                                .clip(CircleShape)
+                                .background(InkPrimary)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onTogglePlay()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                                contentDescription = if (isPlaying) "إيقاف" else "تشغيل",
+                                tint = StageBlack,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(GlassSoft)
+                                .border(1.dp, GlassStroke, CircleShape)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSeekMs((positionMs + 10_000L).coerceAtMost(durationMs))
+                                },
+                            contentAlignment = Alignment.Center
+                        ) { Icon(Icons.Outlined.Forward10, "تقديم 10 ثواني", tint = InkPrimary, modifier = Modifier.size(20.dp)) }
+                    }
+
                     Box(
                         modifier = Modifier
-                            .size(64.dp)
+                            .size(38.dp)
                             .clip(CircleShape)
-                            .background(InkPrimary)
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onTogglePlay()
-                            },
+                            .background(GlassSoft)
+                            .border(1.dp, GlassStroke, CircleShape)
+                            .clickable(enabled = canUndo) { onUndo() },
                         contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
-                            contentDescription = if (isPlaying) "إيقاف" else "تشغيل",
-                            tint = StageBlack,
-                            modifier = Modifier.size(32.dp)
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(GlassSoft)
-                                .border(1.dp, GlassStroke, CircleShape)
-                                .clickable { openSheet = "gaps" },
-                            contentAlignment = Alignment.Center
-                        ) { Icon(Icons.Outlined.ContentCut, "الفراغات", tint = GapCrimson, modifier = Modifier.size(18.dp)) }
-                        Box(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(GlassSoft)
-                                .border(1.dp, GlassStroke, CircleShape)
-                                .clickable(enabled = canUndo) { onUndo() },
-                            contentAlignment = Alignment.Center
-                        ) { Icon(Icons.Outlined.Undo, "تراجع", tint = if (canUndo) InkPrimary else InkSubtle.copy(alpha = 0.4f), modifier = Modifier.size(18.dp)) }
-                    }
+                    ) { Icon(Icons.Outlined.Undo, "تراجع", tint = if (canUndo) InkPrimary else InkSubtle.copy(alpha = 0.4f), modifier = Modifier.size(18.dp)) }
                 }
 
-                // Frosted 4-Icon Dock
+                // Frosted 5-Icon Dock (Gaps • Zoom • Lyrics • Master • Speed — Export is top-right!)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -567,12 +635,17 @@ fun StudioScreen(
                     DockToolItem(Modifier.weight(1f), Icons.Outlined.ZoomIn, s.toolZoom, StemVocals) { openSheet = "zoom" }
                     DockToolItem(
                         Modifier.weight(1f),
+                        Icons.Outlined.Subtitles,
+                        if (s.isEn) "Lyrics" else "كلمات",
+                        if (lyricCues.isNotEmpty()) StemMusic else InkPrimary.copy(alpha = 0.82f)
+                    ) { openSheet = "lyrics" }
+                    DockToolItem(
+                        Modifier.weight(1f),
                         Icons.Outlined.Equalizer,
                         if (masteringEnabled || !eqSettings.isFlat || autoDuckEnabled) "${s.toolMaster} ✓" else s.toolMaster,
                         if (masteringEnabled || !eqSettings.isFlat || autoDuckEnabled) StemVocals else InkMuted
                     ) { openSheet = "master" }
                     DockToolItem(Modifier.weight(1f), Icons.Outlined.Speed, s.toolSpeed, StemDrums) { openSheet = "speed" }
-                    DockToolItem(Modifier.weight(1f), Icons.Outlined.Download, s.toolExport, accent) { openSheet = "export" }
                 }
             }
         }
@@ -613,6 +686,20 @@ fun StudioScreen(
                 onResizeEdge = onResizeSegmentEdge,
                 onUndo = onUndo,
                 onRedo = onRedo,
+                onDone = { openSheet = null }
+            )
+        }
+    } else if (openSheet == "lyrics") {
+        ModalBottomSheet(onDismissRequest = { openSheet = null }, sheetState = sheetState, containerColor = GlassSheet) {
+            LyricsBottomSheet(
+                cues = lyricCues,
+                activeCueIndex = activeCueIndex,
+                statusMessage = exportMessage,
+                isTranscribing = isTranscribing,
+                isBusy = isBusy,
+                onTranscribe = onTranscribe,
+                onSeekMs = { ms -> onSeekMs(ms) },
+                onExportSrt = onExportSrt,
                 onDone = { openSheet = null }
             )
         }
@@ -683,7 +770,10 @@ private fun OverviewTimelineBar(
 ) {
     val latestDur by rememberUpdatedState(durationMs)
     val latestSegs by rememberUpdatedState(segments)
-    val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+    val latestOnSeek by rememberUpdatedState(onSeekMs)
+    var scrubMs by remember { mutableStateOf<Long?>(null) }
+    val displayPos = scrubMs ?: positionMs
+    val progress = if (durationMs > 0L) (displayPos.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
 
     Box(
         modifier = Modifier
@@ -691,13 +781,13 @@ private fun OverviewTimelineBar(
             .height(68.dp)
             .clip(RoundedCornerShape(18.dp))
             .background(Color(0xFF101216))
-            .border(1.dp, GlassStroke, RoundedCornerShape(18.dp))
+            .border(1.dp, if (scrubMs != null) StemMusic.copy(alpha = 0.65f) else GlassStroke, RoundedCornerShape(18.dp))
             .padding(horizontal = 10.dp, vertical = 10.dp)
             .pointerInput(Unit) {
                 detectTapGestures(
                     onTap = { off ->
                         if (latestDur > 0L && size.width > 0) {
-                            onSeekMs(((off.x / size.width).coerceIn(0f, 1f) * latestDur).toLong())
+                            latestOnSeek(((off.x / size.width).coerceIn(0f, 1f) * latestDur).toLong())
                         }
                     },
                     onLongPress = { off ->
@@ -707,6 +797,27 @@ private fun OverviewTimelineBar(
                             if (idx >= 0) onLongPressSegment(idx)
                         }
                     }
+                )
+            }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onDragStart = { off ->
+                        if (latestDur > 0L && size.width > 0) {
+                            scrubMs = ((off.x / size.width).coerceIn(0f, 1f) * latestDur).toLong()
+                        }
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        if (latestDur > 0L && size.width > 0) {
+                            scrubMs = ((change.position.x / size.width).coerceIn(0f, 1f) * latestDur).toLong()
+                        }
+                    },
+                    onDragEnd = {
+                        val finalMs = scrubMs
+                        scrubMs = null
+                        if (finalMs != null) latestOnSeek(finalMs)
+                    },
+                    onDragCancel = { scrubMs = null }
                 )
             }
     ) {
@@ -744,6 +855,11 @@ private fun OverviewTimelineBar(
                 }
                 drawLine(color, Offset(x, mid - amp), Offset(x, mid + amp), strokeWidth = maxOf(2f, step * 0.56f), cap = StrokeCap.Round)
             }
+
+            // Crisp playhead marker so scrubbing position is unmistakable
+            val px = progress * w
+            drawLine(InkPrimary, Offset(px, 0f), Offset(px, h), strokeWidth = if (scrubMs != null) 4f else 2.5f)
+            drawCircle(InkPrimary, radius = if (scrubMs != null) 6f else 4f, center = Offset(px, 4f))
         }
     }
 }
@@ -880,12 +996,12 @@ private fun RoundMSButton(label: String, selected: Boolean, activeBg: Color, act
 
 @Composable
 private fun SlidingABSwitch(isOriginal: Boolean, enabled: Boolean, onToggle: () -> Unit) {
-    val thumbOffset by animateDpAsState(targetValue = if (isOriginal) 61.dp else 0.dp, animationSpec = tween(220), label = "ab")
+    val thumbOffset by animateDpAsState(targetValue = if (isOriginal) 52.dp else 0.dp, animationSpec = tween(220), label = "ab")
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Box(
             modifier = Modifier
-                .width(126.dp)
-                .height(40.dp)
+                .width(108.dp)
+                .height(38.dp)
                 .alpha(if (enabled) 1f else 0.45f)
                 .clip(RoundedCornerShape(999.dp))
                 .background(GlassSoft)
@@ -896,17 +1012,17 @@ private fun SlidingABSwitch(isOriginal: Boolean, enabled: Boolean, onToggle: () 
             Box(
                 modifier = Modifier
                     .offset(x = thumbOffset)
-                    .width(59.dp)
+                    .width(50.dp)
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(999.dp))
                     .background(InkPrimary)
             )
             Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    Text("المفصول", style = MaterialTheme.typography.labelMedium, color = if (!isOriginal) StageBlack else InkMuted, maxLines = 1)
+                    Text("المفصول", style = MaterialTheme.typography.labelSmall, color = if (!isOriginal) StageBlack else InkMuted, maxLines = 1)
                 }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    Text("الأصلي", style = MaterialTheme.typography.labelMedium, color = if (isOriginal) StageBlack else InkMuted, maxLines = 1)
+                    Text("الأصلي", style = MaterialTheme.typography.labelSmall, color = if (isOriginal) StageBlack else InkMuted, maxLines = 1)
                 }
             }
         }
@@ -1327,6 +1443,12 @@ private fun SheetSwitchRow(label: String, checked: Boolean, onChange: (Boolean) 
     }
 }
 
+private data class ActiveEdgeDrag(
+    val index: Int,
+    val moveStart: Boolean,
+    val ms: Long
+)
+
 @Composable
 private fun DualWaveformZoomSheet(
     vocalsPeaks: FloatArray,
@@ -1346,7 +1468,16 @@ private fun DualWaveformZoomSheet(
     var zoom by rememberSaveable { mutableStateOf(2f) }
     val zoomLevels = listOf(1f, 2f, 4f, 8f)
     val latestOnResize by rememberUpdatedState(onResizeEdge)
+    val latestSegs by rememberUpdatedState(segments)
     val safeDur = durationMs.coerceAtLeast(1L)
+    val scrollState = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    var activeDrag by remember { mutableStateOf<ActiveEdgeDrag?>(null) }
+
+    // Pre-downsample bar arrays once per zoom change so dragging runs at silky 60fps!
+    val targetBars = remember(zoom) { (96 * zoom.toInt().coerceIn(1, 4)).coerceAtMost(240) }
+    val vocBars = remember(vocalsPeaks, targetBars) { downsamplePeaks(vocalsPeaks, targetBars) }
+    val instBars = remember(instrumentalPeaks, targetBars) { downsamplePeaks(instrumentalPeaks, targetBars) }
 
     Column(
         modifier = Modifier
@@ -1357,7 +1488,12 @@ private fun DualWaveformZoomSheet(
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Text("محرر الموجة المزدوجة", style = MaterialTheme.typography.headlineSmall)
-            Text("${zoom.toInt()}x", style = MonoReadoutBrightStyle.copy(color = StemVocals))
+            val dragInfo = activeDrag
+            if (dragInfo != null) {
+                Text(formatShortMs(dragInfo.ms), style = MonoReadoutBrightStyle.copy(color = GapCrimson))
+            } else {
+                Text("${zoom.toInt()}x", style = MonoReadoutBrightStyle.copy(color = StemVocals))
+            }
         }
 
         MoisesPillSelector(
@@ -1370,17 +1506,20 @@ private fun DualWaveformZoomSheet(
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(176.dp)
+                    .height(186.dp)
                     .clip(RoundedCornerShape(20.dp))
                     .background(Color.White.copy(alpha = 0.04f))
                     .border(1.dp, GlassStroke, RoundedCornerShape(20.dp))
             ) {
                 val baseW = maxWidth
                 val canvasW = baseW * zoom
-                val scrollState = rememberScrollState()
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                val canvasWidthPx = with(density) { canvasW.toPx() }.coerceAtLeast(1f)
+                val viewportPx = with(density) { baseW.toPx() }
+
                 Box(
                     modifier = Modifier
-                        .horizontalScroll(scrollState)
+                        .horizontalScroll(scrollState, enabled = activeDrag == null)
                         .width(canvasW)
                         .fillMaxHeight()
                 ) {
@@ -1398,108 +1537,141 @@ private fun DualWaveformZoomSheet(
                         val h = size.height
                         val topMid = h * 0.28f
                         val botMid = h * 0.72f
+                        val curDrag = activeDrag
 
-                        // Gap regions
-                        segments.forEach { seg ->
-                            if (seg.action != SegmentAction.KEEP) {
-                                val x0 = (seg.startMs.toFloat() / safeDur) * w
-                                val x1 = (seg.endMs.toFloat() / safeDur) * w
-                                drawRect(
-                                    color = GapCrimson.copy(alpha = 0.20f),
-                                    topLeft = Offset(x0, 0f),
-                                    size = Size((x1 - x0).coerceAtLeast(2f), h)
-                                )
+                        segments.forEachIndexed { idx, seg ->
+                            if (seg.action == SegmentAction.KEEP) return@forEachIndexed
+                            val sMs = if (curDrag != null && curDrag.index == idx && curDrag.moveStart) curDrag.ms else seg.startMs
+                            val eMs = if (curDrag != null && curDrag.index == idx && !curDrag.moveStart) curDrag.ms else seg.endMs
+                            val x0 = (sMs.toFloat() / safeDur) * w
+                            val x1 = (eMs.toFloat() / safeDur) * w
+                            drawRect(
+                                color = GapCrimson.copy(alpha = if (curDrag?.index == idx) 0.30f else 0.20f),
+                                topLeft = Offset(minOf(x0, x1), 0f),
+                                size = Size(abs(x1 - x0).coerceAtLeast(2f), h)
+                            )
+                        }
+
+                        if (vocBars.isNotEmpty()) {
+                            val step = w / vocBars.size
+                            val sw = maxOf(1.5f, step * 0.50f)
+                            for (i in vocBars.indices) {
+                                val amp = (vocBars[i] * h * 0.20f).coerceAtLeast(2f)
+                                val x = i * step + step * 0.5f
+                                drawLine(StemVocals.copy(alpha = 0.85f), Offset(x, topMid - amp), Offset(x, topMid + amp), strokeWidth = sw)
                             }
                         }
 
-                        // Vocals waveform (top)
-                        if (vocalsPeaks.isNotEmpty()) {
-                            val bars = minOf(180, vocalsPeaks.size * maxOf(1, zoom.toInt() / 2))
-                            val step = w / bars
-                            for (i in 0 until bars) {
-                                val idx = ((i.toFloat() / bars) * vocalsPeaks.size).toInt().coerceIn(0, vocalsPeaks.lastIndex)
-                                val amp = (vocalsPeaks[idx] * h * 0.20f).coerceAtLeast(2f)
-                                val x = i * step + step / 2f
-                                drawLine(StemVocals.copy(alpha = 0.85f), Offset(x, topMid - amp), Offset(x, topMid + amp), strokeWidth = maxOf(1.5f, step * 0.52f), cap = StrokeCap.Round)
+                        if (instBars.isNotEmpty()) {
+                            val step = w / instBars.size
+                            val sw = maxOf(1.5f, step * 0.50f)
+                            for (i in instBars.indices) {
+                                val amp = (instBars[i] * h * 0.20f).coerceAtLeast(2f)
+                                val x = i * step + step * 0.5f
+                                drawLine(StemMusic.copy(alpha = 0.78f), Offset(x, botMid - amp), Offset(x, botMid + amp), strokeWidth = sw)
                             }
                         }
 
-                        // Instrumental waveform (bottom)
-                        if (instrumentalPeaks.isNotEmpty()) {
-                            val bars = minOf(180, instrumentalPeaks.size * maxOf(1, zoom.toInt() / 2))
-                            val step = w / bars
-                            for (i in 0 until bars) {
-                                val idx = ((i.toFloat() / bars) * instrumentalPeaks.size).toInt().coerceIn(0, instrumentalPeaks.lastIndex)
-                                val amp = (instrumentalPeaks[idx] * h * 0.20f).coerceAtLeast(2f)
-                                val x = i * step + step / 2f
-                                drawLine(StemMusic.copy(alpha = 0.78f), Offset(x, botMid - amp), Offset(x, botMid + amp), strokeWidth = maxOf(1.5f, step * 0.52f), cap = StrokeCap.Round)
-                            }
-                        }
-
-                        // Center divider + playhead
-                        drawLine(GlassStroke, Offset(0f, h / 2f), Offset(w, h / 2f), strokeWidth = 1f)
+                        drawLine(GlassStroke, Offset(0f, h * 0.5f), Offset(w, h * 0.5f), strokeWidth = 1f)
                         val px = (positionMs.toFloat() / safeDur).coerceIn(0f, 1f) * w
                         drawLine(InkPrimary, Offset(px, 0f), Offset(px, h), strokeWidth = 3f)
                     }
 
-                    // Draggable start / end handles for every non-KEEP cut segment!
-                    val density = androidx.compose.ui.platform.LocalDensity.current
-                    val canvasWidthPx = with(density) { canvasW.toPx() }.coerceAtLeast(1f)
+                    // Comfortable 32dp handles using stable pointerInput keys (zero drag restarts!)
                     segments.forEachIndexed { idx, seg ->
                         if (seg.action == SegmentAction.KEEP) return@forEachIndexed
-                        val xStartDp = canvasW * (seg.startMs.toFloat() / safeDur)
-                        val xEndDp = canvasW * (seg.endMs.toFloat() / safeDur)
+                        val curDrag = activeDrag
+                        val dispStart = if (curDrag != null && curDrag.index == idx && curDrag.moveStart) curDrag.ms else seg.startMs
+                        val dispEnd = if (curDrag != null && curDrag.index == idx && !curDrag.moveStart) curDrag.ms else seg.endMs
+                        val xStartDp = canvasW * (dispStart.toFloat() / safeDur)
+                        val xEndDp = canvasW * (dispEnd.toFloat() / safeDur)
 
                         Box(
                             modifier = Modifier
-                                .offset(x = xStartDp - 10.dp)
-                                .width(20.dp)
+                                .offset(x = xStartDp - 16.dp)
+                                .width(32.dp)
                                 .fillMaxHeight()
-                                .pointerInput(idx, safeDur, canvasWidthPx, seg.startMs) {
-                                    var dragMs = seg.startMs.toFloat()
+                                .pointerInput(idx, safeDur, canvasWidthPx) {
+                                    var dragMs = 0f
                                     detectHorizontalDragGestures(
-                                        onDragStart = { dragMs = seg.startMs.toFloat() },
+                                        onDragStart = {
+                                            val cur = latestSegs.getOrNull(idx) ?: return@detectHorizontalDragGestures
+                                            dragMs = cur.startMs.toFloat()
+                                            activeDrag = ActiveEdgeDrag(idx, true, cur.startMs)
+                                        },
                                         onHorizontalDrag = { change, dragAmount ->
                                             change.consume()
-                                            dragMs = (dragMs + (dragAmount / canvasWidthPx) * safeDur).coerceIn(0f, safeDur.toFloat())
-                                            latestOnResize(idx, true, dragMs.toLong(), false)
+                                            val cur = latestSegs.getOrNull(idx) ?: return@detectHorizontalDragGestures
+                                            val maxAllowed = (cur.endMs - 180L).coerceAtLeast(0L).toFloat()
+                                            dragMs = (dragMs + (dragAmount / canvasWidthPx) * safeDur).coerceIn(0f, maxAllowed)
+                                            activeDrag = ActiveEdgeDrag(idx, true, dragMs.toLong())
                                         },
-                                        onDragEnd = { latestOnResize(idx, true, dragMs.toLong(), true) }
+                                        onDragEnd = {
+                                            val finalMs = dragMs.toLong()
+                                            activeDrag = null
+                                            latestOnResize(idx, true, finalMs, true)
+                                        },
+                                        onDragCancel = { activeDrag = null }
                                     )
                                 }
                                 .clickable { onToggleSegment(idx) },
                             contentAlignment = Alignment.Center
                         ) {
-                            Box(Modifier.width(3.dp).fillMaxHeight(0.88f).clip(RoundedCornerShape(4.dp)).background(GapCrimson))
+                            Box(Modifier.width(if (curDrag?.index == idx && curDrag.moveStart) 5.dp else 3.5.dp).fillMaxHeight(0.86f).clip(RoundedCornerShape(4.dp)).background(GapCrimson))
                         }
 
                         Box(
                             modifier = Modifier
-                                .offset(x = xEndDp - 10.dp)
-                                .width(20.dp)
+                                .offset(x = xEndDp - 16.dp)
+                                .width(32.dp)
                                 .fillMaxHeight()
-                                .pointerInput(idx, safeDur, canvasWidthPx, seg.endMs) {
-                                    var dragMs = seg.endMs.toFloat()
+                                .pointerInput(idx + 10000, safeDur, canvasWidthPx) {
+                                    var dragMs = 0f
                                     detectHorizontalDragGestures(
-                                        onDragStart = { dragMs = seg.endMs.toFloat() },
+                                        onDragStart = {
+                                            val cur = latestSegs.getOrNull(idx) ?: return@detectHorizontalDragGestures
+                                            dragMs = cur.endMs.toFloat()
+                                            activeDrag = ActiveEdgeDrag(idx, false, cur.endMs)
+                                        },
                                         onHorizontalDrag = { change, dragAmount ->
                                             change.consume()
-                                            dragMs = (dragMs + (dragAmount / canvasWidthPx) * safeDur).coerceIn(0f, safeDur.toFloat())
-                                            latestOnResize(idx, false, dragMs.toLong(), false)
+                                            val cur = latestSegs.getOrNull(idx) ?: return@detectHorizontalDragGestures
+                                            val minAllowed = (cur.startMs + 180L).coerceAtMost(safeDur).toFloat()
+                                            dragMs = (dragMs + (dragAmount / canvasWidthPx) * safeDur).coerceIn(minAllowed, safeDur.toFloat())
+                                            activeDrag = ActiveEdgeDrag(idx, false, dragMs.toLong())
                                         },
-                                        onDragEnd = { latestOnResize(idx, false, dragMs.toLong(), true) }
+                                        onDragEnd = {
+                                            val finalMs = dragMs.toLong()
+                                            activeDrag = null
+                                            latestOnResize(idx, false, finalMs, true)
+                                        },
+                                        onDragCancel = { activeDrag = null }
                                     )
-                                },
+                                }
+                                .clickable { onToggleSegment(idx) },
                             contentAlignment = Alignment.Center
                         ) {
-                            Box(Modifier.width(3.dp).fillMaxHeight(0.88f).clip(RoundedCornerShape(4.dp)).background(GapCrimson))
+                            Box(Modifier.width(if (curDrag?.index == idx && !curDrag.moveStart) 5.dp else 3.5.dp).fillMaxHeight(0.86f).clip(RoundedCornerShape(4.dp)).background(GapCrimson))
                         }
                     }
+                }
+
+                // Quick jump-to-playhead pill
+                Surface(
+                    onClick = {
+                        val targetPx = ((positionMs.toFloat() / safeDur) * canvasWidthPx - viewportPx * 0.4f).toInt().coerceAtLeast(0)
+                        scope.launch { scrollState.animateScrollTo(targetPx) }
+                    },
+                    color = StageBlack.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)
+                ) {
+                    Icon(Icons.Outlined.MyLocation, "المؤشر", tint = InkPrimary, modifier = Modifier.padding(6.dp).size(16.dp))
                 }
             }
         }
 
-        Text("اسحب الحواف الحمراء لتعديل حدود الفراغ بدقة • اضغط للقفز", style = MaterialTheme.typography.bodySmall, color = InkSubtle)
+        Text("اسحب الحواف الحمراء لتعديل حدود الفراغ بسلاسة • اضغط على الموجة للقفز", style = MaterialTheme.typography.bodySmall, color = InkSubtle)
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             TextButton(onClick = onUndo, enabled = canUndo) { Text("تراجع", color = if (canUndo) InkPrimary else InkSubtle) }
@@ -1509,6 +1681,188 @@ private fun DualWaveformZoomSheet(
                 Text("تم", fontWeight = FontWeight.Bold)
             }
         }
+    }
+}
+
+private data class LyricCue(val startMs: Long, val endMs: Long, val text: String)
+
+private fun parseSrtCues(srt: String?): List<LyricCue> {
+    if (srt.isNullOrBlank()) return emptyList()
+    val tsRe = Regex("""(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})""")
+    fun toMs(g: List<String>, off: Int): Long =
+        g[off].toLong() * 3_600_000L + g[off + 1].toLong() * 60_000L + g[off + 2].toLong() * 1_000L + g[off + 3].toLong()
+    val blocks = srt.replace("\r\n", "\n").trim().split(Regex("""\n{2,}"""))
+    val out = mutableListOf<LyricCue>()
+    for (block in blocks) {
+        val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val tsIdx = lines.indexOfFirst { tsRe.containsMatchIn(it) }
+        if (tsIdx < 0) continue
+        val m = tsRe.find(lines[tsIdx]) ?: continue
+        val start = toMs(m.groupValues, 1)
+        val end = toMs(m.groupValues, 5)
+        val text = lines.drop(tsIdx + 1).joinToString(" ").trim()
+        if (text.isNotEmpty()) out.add(LyricCue(start, maxOf(start + 200L, end), text))
+    }
+    return out
+}
+
+private fun downsamplePeaks(src: FloatArray, target: Int): FloatArray {
+    if (src.isEmpty() || target <= 0) return FloatArray(0)
+    if (src.size <= target) return src
+    return FloatArray(target) { i ->
+        val start = ((i.toLong() * src.size) / target).toInt()
+        val end = (((i + 1L) * src.size) / target).toInt().coerceIn(start + 1, src.size)
+        var peak = 0f
+        for (j in start until end) {
+            if (src[j] > peak) peak = src[j]
+        }
+        peak
+    }
+}
+
+@Composable
+private fun LyricsBottomSheet(
+    cues: List<LyricCue>,
+    activeCueIndex: Int,
+    statusMessage: String?,
+    isTranscribing: Boolean,
+    isBusy: Boolean,
+    onTranscribe: (String) -> Unit,
+    onSeekMs: (Long) -> Unit,
+    onExportSrt: () -> Unit,
+    onDone: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Outlined.Subtitles, null, tint = StemMusic, modifier = Modifier.size(22.dp))
+                Text("كلمات الأغنية", style = MaterialTheme.typography.headlineSmall)
+            }
+            if (cues.isNotEmpty()) {
+                Text("${cues.size} سطر", style = MonoReadoutStyle.copy(color = StemVocals))
+            }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = { onTranscribe("ar") },
+                enabled = !isTranscribing && !isBusy,
+                modifier = Modifier.weight(1f).height(46.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = StemMusic, contentColor = StageBlack)
+            ) {
+                if (isTranscribing) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = StageBlack)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(if (isTranscribing) "جاري…" else "تفريغ عربي", fontWeight = FontWeight.Bold, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = { onTranscribe("auto") },
+                enabled = !isTranscribing && !isBusy,
+                modifier = Modifier.weight(1f).height(46.dp),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, GlassStroke)
+            ) {
+                Text("تلقائي", color = InkPrimary, maxLines = 1)
+            }
+        }
+
+        if (!statusMessage.isNullOrBlank()) {
+            Text(
+                statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (statusMessage.contains("فشل") || statusMessage.contains("خطأ")) GapCrimson else StemVocals
+            )
+        }
+
+        if (cues.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(140.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(GlassSoft),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    if (isTranscribing) "Whisper بيفرّغ الكلمات على سيرفر Kaggle…" else "لسه مفيش كلمات — اضغط «تفريغ عربي» أو «تلقائي»",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = InkMuted
+                )
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(260.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color.White.copy(alpha = 0.04f))
+                    .border(1.dp, GlassStroke, RoundedCornerShape(18.dp))
+                    .verticalScroll(rememberScrollState())
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                cues.forEachIndexed { idx, cue ->
+                    val isActive = idx == activeCueIndex
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isActive) StemMusic.copy(alpha = 0.18f) else Color.Transparent)
+                            .clickable { onSeekMs(cue.startMs) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(formatShortMs(cue.startMs), style = MonoReadoutStyle.copy(color = if (isActive) StemMusic else InkSubtle))
+                        Text(
+                            cue.text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (isActive) InkPrimary else InkMuted,
+                            fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { clipboard.setText(AnnotatedString(cues.joinToString("\n") { it.text })) },
+                    modifier = Modifier.weight(1f).height(44.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, GlassStroke)
+                ) {
+                    Icon(Icons.Outlined.ContentCopy, null, tint = InkPrimary, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("نسخ النص", color = InkPrimary, maxLines = 1)
+                }
+                Button(
+                    onClick = onExportSrt,
+                    enabled = !isBusy,
+                    modifier = Modifier.weight(1f).height(44.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = StemVocals, contentColor = StageBlack)
+                ) {
+                    Text("حفظ SRT", fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+            }
+        }
+
+        Button(
+            onClick = onDone,
+            modifier = Modifier.fillMaxWidth().height(46.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = StageBlack)
+        ) { Text("تم", fontWeight = FontWeight.Bold) }
     }
 }
 

@@ -89,6 +89,7 @@ class MultiTrackPlayer(
 ) : Closeable {
 
     private val origWavRef = AtomicReference<File?>(initialOriginalWav)
+    private val origDirty = AtomicBoolean(false)
     private val header = AudioGainUtils.readWavHeader(vocalsWav)
     val sampleRateHz: Int = header.sampleRateHz
     private val channels = header.channels
@@ -127,6 +128,7 @@ class MultiTrackPlayer(
 
     fun setOriginalWav(file: File?) {
         origWavRef.set(file)
+        origDirty.set(true)
     }
 
     fun updateMixer(state: MixerState) {
@@ -279,6 +281,13 @@ class MultiTrackPlayer(
                                 val byteLen = count * channels * 2
                                 val state = mixerState.get()
 
+                                if (origDirty.getAndSet(false)) {
+                                    runCatching { origRaf?.close() }
+                                    origRaf = null
+                                    origHdr = null
+                                    currentOrigFile = null
+                                    notifiedMismatch = false
+                                }
                                 if (origRaf == null && state.abCompareOriginal) {
                                     val candidate = origWavRef.get()?.takeIf { it.exists() }
                                     if (candidate != null) {

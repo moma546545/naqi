@@ -1011,6 +1011,23 @@ def _format_srt_ts(sec: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def _decode_for_whisper(audio_path: Path) -> np.ndarray:
+    """Decodes audio to mono 16 kHz float32 PCM via ffmpeg to bypass PyAV
+    (`av.open(..., metadata_errors='ignore')` breaks on newer PyAV + Python 3.13).
+    """
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-threads", "0", "-i", str(audio_path),
+            "-f", "f32le", "-acodec", "pcm_f32le",
+            "-ac", "1", "-ar", "16000", "-",
+        ],
+        stdout=subprocess.PIPE,
+        check=True,
+    )
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
 @app.post("/transcribe")
 async def transcribe_audio(
     file: UploadFile = File(...),
@@ -1049,8 +1066,11 @@ async def transcribe_audio(
                 _whisper_model = WhisperModel("large-v3-turbo", device=device, compute_type=compute)
 
             lang_arg = None if language.strip().lower() in ("", "auto") else language.strip().lower()
+            audio_np = _decode_for_whisper(in_path)
+            if audio_np.size == 0:
+                return {"language": lang_arg or "auto", "srt": ""}
             segments_gen, info = _whisper_model.transcribe(
-                str(in_path), language=lang_arg, vad_filter=True, beam_size=4
+                audio_np, language=lang_arg, vad_filter=True, beam_size=4
             )
             srt_lines: list[str] = []
             for idx, seg in enumerate(segments_gen, start=1):

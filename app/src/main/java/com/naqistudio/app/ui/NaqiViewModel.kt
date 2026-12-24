@@ -161,6 +161,11 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var isTranscribing by mutableStateOf(false)
         private set
+    var isPreparingOriginal by mutableStateOf(false)
+        private set
+    var originalPrepError by mutableStateOf<String?>(null)
+        private set
+    private val preparingOrigIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     var loopStartMs by mutableStateOf<Long?>(null)
         private set
     var loopEndMs by mutableStateOf<Long?>(null)
@@ -428,6 +433,21 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun autoMatchOutputFormatFor(displayName: String) {
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+        val matched = when (ext) {
+            "flac" -> CloudOutputFormat.FLAC
+            "wav" -> CloudOutputFormat.WAV
+            "m4a", "aac" -> CloudOutputFormat.M4A
+            "ogg", "opus" -> CloudOutputFormat.OGG
+            "mp3" -> CloudOutputFormat.MP3
+            else -> null
+        }
+        if (matched != null && cloudConfig.selectedOutputFormatId != matched.id) {
+            updateCloudConfig(cloudConfig.copy(selectedOutputFormatId = matched.id))
+        }
+    }
+
     fun inspectMediaUri(uri: Uri) {
         persistReadPermission(uri)
         batchItems = emptyList()
@@ -439,6 +459,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     importedMedia = it
                     trimStartMs = 0L
                     trimEndMs = it.durationMs
+                    autoMatchOutputFormatFor(it.displayName)
                     selectedTab = 0
                 }
                 .onFailure {
@@ -459,6 +480,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     BatchQueueItem(uriString = meta.uriString, displayName = meta.displayName)
                 }.getOrNull()
             }
+            loaded.firstOrNull()?.let { autoMatchOutputFormatFor(it.displayName) }
             batchItems = loaded
             isImporting = false
         }
@@ -914,28 +936,47 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun scheduleBackgroundOriginalPrep(project: StudioProject, vocWav: File, origWav: File) {
+        if (!preparingOrigIds.add(project.id)) return
+        if (activeProject?.id == project.id) {
+            isPreparingOriginal = true
+            originalPrepError = null
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val decoded = MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.parse(project.sourceUri), origWav)
-                val vocSr = AudioGainUtils.readWavHeader(vocWav).sampleRateHz
-                if (decoded.sampleRateHz != vocSr) {
-                    val tmpPcm = File(origWav.parentFile, "orig_align.f32")
-                    val alignedWav = File(origWav.parentFile, "orig_aligned.wav")
-                    val info = MediaDecoder.decodeToFloatPcmFile(appContext, Uri.parse(project.sourceUri), tmpPcm)
-                    AudioDecodeHelper.writeResampledWav(tmpPcm, alignedWav, info.sampleRateHz, info.channels, vocSr)
-                    tmpPcm.delete()
-                    origWav.delete()
-                    alignedWav.renameTo(origWav)
-                }
-                if (origWav.exists() && origWav.parentFile?.exists() == true) {
-                    projectStore.save(project.copy(originalWavPath = origWav.absolutePath))
+            try {
+                runCatching {
+                    val decoded = MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.parse(project.sourceUri), origWav)
+                    val vocSr = AudioGainUtils.readWavHeader(vocWav).sampleRateHz
+                    if (decoded.sampleRateHz != vocSr) {
+                        val tmpPcm = File(origWav.parentFile, "orig_align.f32")
+                        val alignedWav = File(origWav.parentFile, "orig_aligned.wav")
+                        val info = MediaDecoder.decodeToFloatPcmFile(appContext, Uri.parse(project.sourceUri), tmpPcm)
+                        AudioDecodeHelper.writeResampledWav(tmpPcm, alignedWav, info.sampleRateHz, info.channels, vocSr)
+                        tmpPcm.delete()
+                        origWav.delete()
+                        alignedWav.renameTo(origWav)
+                    }
+                    check(origWav.exists() && origWav.length() > 44L) { "تعذّر تجهيز الصوت الأصلي" }
+                    val latestProj = projectStore.listAll().firstOrNull { it.id == project.id } ?: project
+                    projectStore.save(latestProj.copy(originalWavPath = origWav.absolutePath))
                     withContext(Dispatchers.Main) {
                         if (activeProject?.id == project.id) {
                             activeProject = activeProject?.copy(originalWavPath = origWav.absolutePath)
                             player?.setOriginalWav(origWav)
+                            isPreparingOriginal = false
+                            originalPrepError = null
+                        }
+                    }
+                }.onFailure {
+                    origWav.delete()
+                    withContext(Dispatchers.Main) {
+                        if (activeProject?.id == project.id) {
+                            isPreparingOriginal = false
+                            originalPrepError = "الأصلي غير متاح"
                         }
                     }
                 }
+            } finally {
+                preparingOrigIds.remove(project.id)
             }
         }
     }
@@ -1083,7 +1124,9 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             snackbarMessage = "ملف الصوت غير موجود على الجهاز"
             return
         }
-        val origFile = project.originalWavPath?.let { File(it) }
+        val origFile = project.originalWavPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 44L }
+        isPreparingOriginal = false
+        originalPrepError = null
         val extraFiles = project.extraStems.mapValues { File(it.value) }.filterValues { it.exists() }
         val newPlayer = MultiTrackPlayer(
             initialOriginalWav = origFile,
@@ -1103,6 +1146,11 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         player = newPlayer
         durationMs = newPlayer.durationMs
         sampleRateHz = newPlayer.sampleRateHz
+        // Automatically prepare aligned original.wav for A/B comparison (fixes batch & non-video songs!)
+        if (!project.isJumpcutOnly && origFile == null && project.sourceUri.isNotBlank()) {
+            val dir = project.projectDir() ?: File(appContext.filesDir, "jobs/${project.id}").apply { mkdirs() }
+            scheduleBackgroundOriginalPrep(project, vocFile, File(dir, "original.wav"))
+        }
         val subtitle = buildList {
             add(if (project.isJumpcutOnly) "Auto-Jumpcut" else project.modelId)
             project.bpm?.let { add("$it BPM") }
@@ -1209,8 +1257,35 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun seekToMs(ms: Long) {
-        positionMs = ms.coerceIn(0L, durationMs)
-        player?.seekToMs(positionMs)
+        val target = ms.coerceIn(0L, durationMs)
+        positionMs = target
+        val p = player ?: return
+        val hasCuts = segments.any { it.action == com.naqistudio.app.ml.vad.SegmentAction.CUT }
+        val lA = loopStartMs
+        val lB = loopEndMs
+        val hasValidLoop = lA != null && lB != null && lB - lA >= 250L
+        if (isPlaying && skipGapsLive && hasCuts && !hasValidLoop) {
+            val keptRanges = GapRemoverEngine.keptPreviewSegments(segments)
+                .filter { it.endMs > target }
+                .map { maxOf(it.startMs, target) to it.endMs }
+            if (keptRanges.isEmpty()) {
+                p.stop()
+                isPlaying = false
+                stemLevels = emptyMap()
+                updateMediaSessionState(false)
+            } else {
+                p.playSequence(
+                    ranges = keptRanges,
+                    onPositionMs = { pos -> mainHandler.post { positionMs = pos } },
+                    onStemLevels = { lvls -> mainHandler.post { stemLevels = lvls } },
+                    onOriginalMismatch = { mainHandler.post { snackbarMessage = "جاري محاذاة الأصلي (A/B)…" } },
+                    onFinished = { mainHandler.post { isPlaying = false; stemLevels = emptyMap(); updateMediaSessionState(false) } }
+                )
+            }
+        } else {
+            p.seekToMs(target)
+        }
+        updateMediaSessionState(isPlaying)
     }
 
     fun updateMixer(state: MixerState) {
@@ -1382,10 +1457,21 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         exportMessage = "جاري تفريغ الكلمات بالذكاء الاصطناعي (Whisper)…"
         viewModelScope.launch {
             runCatching {
-                val uploadFile = if (vocSrc.extension.equals("wav", ignoreCase = true) && vocSrc.length() > 14 * 1048576L) {
+                val extLower = vocSrc.extension.lowercase()
+                val uploadFile = if ((extLower == "wav" || extLower == "flac") && vocSrc.length() > 10 * 1048576L) {
+                    val tmpWav = if (extLower == "wav") vocSrc else File(appContext.cacheDir, "_tr_voc.wav").also {
+                        MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.fromFile(vocSrc), it)
+                    }
                     val tmpM4a = File(appContext.cacheDir, "_tr_voc.m4a")
-                    AacM4aExporter.exportFromWav(vocSrc, tmpM4a, bitrateBps = 128_000)
-                    tmpM4a
+                    val hdr = runCatching { AudioGainUtils.readWavHeader(tmpWav) }.getOrNull()
+                    if (hdr != null && hdr.audioFormat == 1 && hdr.bitsPerSample == 16) {
+                        AacM4aExporter.exportFromWav(tmpWav, tmpM4a, bitrateBps = 96_000)
+                        if (tmpWav !== vocSrc) tmpWav.delete()
+                        tmpM4a
+                    } else {
+                        if (tmpWav !== vocSrc) tmpWav.delete()
+                        vocSrc
+                    }
                 } else {
                     vocSrc
                 }

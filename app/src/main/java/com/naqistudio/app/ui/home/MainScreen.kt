@@ -235,6 +235,8 @@ fun MainScreen(
                     eqSettings = vm.eqSettings,
                     autoDuckEnabled = vm.autoDuckEnabled,
                     isTranscribing = vm.isTranscribing,
+                    isPreparingOriginal = vm.isPreparingOriginal,
+                    originalPrepError = vm.originalPrepError,
                     loopStartMs = vm.loopStartMs,
                     loopEndMs = vm.loopEndMs,
                     canUndo = vm.canUndo,
