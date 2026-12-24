@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.naqistudio.app.ml.cloud.BatchQueueWorker
 import com.naqistudio.app.ml.cloud.JobWatchWorker
 import com.naqistudio.app.ui.NaqiViewModel
 import com.naqistudio.app.ui.home.MainScreen
@@ -68,16 +69,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        JobWatchWorker.cancel(this)
         vm.refreshProjectsAndStorage()
-        vm.resumeActiveJobIfNeeded()
     }
 
     override fun onStop() {
         super.onStop()
-        if (!isChangingConfigurations && vm.hasActiveCloudJob()) {
-            JobWatchWorker.enqueue(this)
-        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -87,6 +83,10 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.getBooleanExtra(BatchQueueWorker.EXTRA_OPEN_LIBRARY, false)) {
+            vm.selectTab(1)
+            return
+        }
         val openProjectId = intent.getStringExtra(JobWatchWorker.EXTRA_OPEN_PROJECT_ID)
         if (!openProjectId.isNullOrBlank()) {
             vm.openProjectById(openProjectId)

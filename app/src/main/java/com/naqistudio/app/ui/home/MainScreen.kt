@@ -110,6 +110,7 @@ import com.naqistudio.app.BuildConfig
 import com.naqistudio.app.core.audio.AudioGainUtils
 import com.naqistudio.app.data.StudioProject
 import com.naqistudio.app.ml.cloud.CloudConfig
+import com.naqistudio.app.ml.cloud.CloudKeepMode
 import com.naqistudio.app.ml.cloud.CloudOutputFormat
 import com.naqistudio.app.ml.cloud.CloudPreset
 import com.naqistudio.app.ml.cloud.CloudQuality
@@ -1084,6 +1085,43 @@ private fun ImportBottomSheet(
                     colors = SwitchDefaults.colors(checkedThumbColor = InkPrimary, checkedTrackColor = StemVocals)
                 )
             }
+        }
+
+        Text("عاوز تحتفظ بإيه؟ (الصوت أو الموسيقى أسرع 50%)", style = MaterialTheme.typography.bodySmall)
+        Row(
+            modifier = Modifier.fillMaxWidth().height(42.dp).clip(RoundedCornerShape(14.dp)).background(GlassSoft).padding(3.dp)
+        ) {
+            CloudKeepMode.entries.forEach { km ->
+                val sel = cfg.selectedKeepModeId == km.id
+                Box(
+                    modifier = Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(11.dp)).background(if (sel) StemVocals else Color.Transparent).clickable { vm.updateCloudConfig(cfg.copy(selectedKeepModeId = km.id)) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        when (km) {
+                            CloudKeepMode.BOTH -> "الاثنين"
+                            CloudKeepMode.VOCALS -> "الصوت فقط"
+                            CloudKeepMode.INSTRUMENTAL -> "الموسيقى فقط"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (sel) StageBlack else InkMuted,
+                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Column(Modifier.weight(1f)) {
+                Text("حفظ تلقائي في Music/NaqiStudio", style = MaterialTheme.typography.bodyMedium)
+                Text("يشتغل في الخلفية ويحفظ الكل مرة واحدة مع إشعار", style = MaterialTheme.typography.bodySmall)
+            }
+            Switch(
+                checked = cfg.autoSaveToDevice,
+                onCheckedChange = { vm.updateCloudConfig(cfg.copy(autoSaveToDevice = it)) },
+                colors = SwitchDefaults.colors(checkedThumbColor = InkPrimary, checkedTrackColor = StemVocals)
+            )
         }
 
         Text("صيغة المسارات المرجعة من السيرفر", style = MaterialTheme.typography.bodySmall)

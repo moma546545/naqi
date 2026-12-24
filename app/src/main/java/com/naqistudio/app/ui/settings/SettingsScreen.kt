@@ -74,6 +74,7 @@ import com.naqistudio.app.data.AppAccent
 import com.naqistudio.app.data.AppLanguage
 import com.naqistudio.app.data.AppSettings
 import com.naqistudio.app.ml.cloud.CloudConfig
+import com.naqistudio.app.ml.cloud.CloudKeepMode
 import com.naqistudio.app.ml.cloud.CloudOutputFormat
 import com.naqistudio.app.ml.cloud.CloudPreset
 import com.naqistudio.app.ml.cloud.CloudQuality
@@ -362,6 +363,38 @@ fun SettingsScreen(
 
                     SettingsToggleRow(s.dereverbDefault, null, cfg.applyDereverb, accent) {
                         vm.updateCloudConfig(cfg.copy(applyDereverb = it))
+                    }
+
+                    Text(if (s.isEn) "Keep stems" else "الاحتفاظ بالمسارات", style = MaterialTheme.typography.bodySmall)
+                    Row(modifier = Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(14.dp)).background(GlassSoft).padding(3.dp)) {
+                        CloudKeepMode.entries.forEach { km ->
+                            val sel = cfg.selectedKeepModeId == km.id
+                            Box(
+                                modifier = Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(11.dp)).background(if (sel) accent else Color.Transparent).clickable { vm.updateCloudConfig(cfg.copy(selectedKeepModeId = km.id)) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    if (s.isEn) km.labelEn else when (km) {
+                                        CloudKeepMode.BOTH -> "الاثنين"
+                                        CloudKeepMode.VOCALS -> "الصوت فقط"
+                                        CloudKeepMode.INSTRUMENTAL -> "الموسيقى فقط"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (sel) StageBlack else InkMuted,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    SettingsToggleRow(
+                        if (s.isEn) "Auto-save to Music/NaqiStudio" else "حفظ تلقائي في Music/NaqiStudio",
+                        if (s.isEn) "Saves single & batch results directly when done" else "يحفظ كل الأغاني تلقائياً في مجلد Music مع إشعار",
+                        cfg.autoSaveToDevice,
+                        accent
+                    ) {
+                        vm.updateCloudConfig(cfg.copy(autoSaveToDevice = it))
                     }
                 }
 

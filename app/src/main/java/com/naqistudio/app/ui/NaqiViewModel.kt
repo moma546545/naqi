@@ -40,12 +40,18 @@ import com.naqistudio.app.data.ProjectStore
 import com.naqistudio.app.data.StudioProject
 import com.naqistudio.app.ml.cloud.ActiveCloudJob
 import com.naqistudio.app.ml.cloud.ActiveJobStore
+import com.naqistudio.app.ml.cloud.BatchQueueSnapshot
+import com.naqistudio.app.ml.cloud.BatchQueueStore
+import com.naqistudio.app.ml.cloud.BatchQueueWorker
 import com.naqistudio.app.ml.cloud.CloudConfig
 import com.naqistudio.app.ml.cloud.CloudConfigStore
+import com.naqistudio.app.ml.cloud.CloudKeepMode
 import com.naqistudio.app.ml.cloud.CloudOutputFormat
 import com.naqistudio.app.ml.cloud.CloudPreset
 import com.naqistudio.app.ml.cloud.CloudProgressUpdate
 import com.naqistudio.app.ml.cloud.CloudSeparatorClient
+import com.naqistudio.app.ml.cloud.PersistedQueueItem
+import com.naqistudio.app.ml.cloud.QueueItemStatus
 import com.naqistudio.app.ml.vad.GapDetectionMode
 import com.naqistudio.app.ml.vad.GapDetectorConfig
 import com.naqistudio.app.ml.vad.GapHistory
@@ -205,9 +211,74 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         mediaController.updatePlaybackState(playing, positionMs)
     }
 
+    private var lastObservedBatchId: String? = null
+    private var lastObservedBatchActive = false
+
     init {
         refreshProjectsAndStorage()
         checkForAppUpdate(silent = true)
+        observeBackgroundQueue()
+    }
+
+    private fun observeBackgroundQueue() {
+        BatchQueueStore.load(appContext)
+        viewModelScope.launch {
+            BatchQueueStore.state.collect { snap ->
+                if (snap == null) return@collect
+                val total = snap.items.size.coerceAtLeast(1)
+                val curIdx = snap.currentIndex.coerceIn(0, snap.items.lastIndex)
+                val curItem = snap.items[curIdx]
+
+                // Sync batch queue cards cleanly while active or right as it finishes
+                if (snap.isActive || (lastObservedBatchActive && lastObservedBatchId == snap.batchId)) {
+                    batchItems = snap.items.map { qi ->
+                        BatchQueueItem(
+                            uriString = qi.uriString,
+                            displayName = qi.displayName,
+                            status = when (qi.status) {
+                                QueueItemStatus.QUEUED -> BatchStatus.QUEUED
+                                QueueItemStatus.RUNNING -> BatchStatus.RUNNING
+                                QueueItemStatus.DONE -> BatchStatus.DONE
+                                QueueItemStatus.FAILED -> BatchStatus.FAILED
+                            },
+                            error = qi.error
+                        )
+                    }
+                }
+
+                if (snap.isActive) {
+                    val overall = ((snap.doneCount + curItem.progress.coerceIn(0f, 1f)) / total).coerceIn(0.01f, 0.99f)
+                    val label = if (snap.isBatch) {
+                        "${snap.doneCount + 1}/$total — ${curItem.displayName} • ${curItem.statusText}"
+                    } else {
+                        curItem.statusText.ifBlank { "جاري الفصل في الخلفية…" }
+                    }
+                    separationState = SeparationUiState(
+                        isRunning = true,
+                        progress = if (lastObservedBatchId == snap.batchId) maxOf(separationState.progress, overall) else overall,
+                        phaseIndex = curItem.phaseIndex,
+                        etaSeconds = curItem.etaSeconds,
+                        startedAtMs = snap.startedAtMs,
+                        statusText = label
+                    )
+                } else if (lastObservedBatchActive && lastObservedBatchId == snap.batchId) {
+                    val msg = snap.summaryText ?: "اكتملت المهمة"
+                    separationState = SeparationUiState(isRunning = false, progress = 1f, statusText = msg)
+                    snackbarMessage = msg
+                    refreshProjectsAndStorage()
+                    if (!snap.isBatch) {
+                        val pid = snap.items.firstOrNull()?.projectId
+                        if (pid != null && snap.items.firstOrNull()?.status == QueueItemStatus.DONE) {
+                            openProjectById(pid)
+                        }
+                    } else if (snap.doneCount > 0) {
+                        selectedTab = 1
+                    }
+                }
+                lastObservedBatchId = snap.batchId
+                lastObservedBatchActive = snap.isActive
+            }
+        }
     }
 
     fun checkForAppUpdate(silent: Boolean = false) {
@@ -229,8 +300,12 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     else -> null
                 }
                 if (rel != null && !silent) snackbarMessage = "تحديث جديد متاح: ${rel.tagName}"
-            }.onFailure {
-                if (!silent) updateStatusText = "تعذّر فحص التحديثات"
+            }.onFailure { err ->
+                if (!silent) {
+                    val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: "تعذّر فحص التحديثات"
+                    updateStatusText = msg
+                    snackbarMessage = msg
+                }
             }
             isCheckingUpdate = false
         }
@@ -398,16 +473,23 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelActiveCloudJob() {
+        BatchQueueWorker.cancel(appContext)
         activeCloudTask?.cancel()
         activeCloudTask = null
+        val snap = BatchQueueStore.load(appContext)
+        val activeRemote = snap?.items?.firstOrNull { it.status == QueueItemStatus.RUNNING }?.remoteJobId
         val active = activeJobStore.load()
         val cfg = cloudConfig
         activeJobStore.clear()
+        BatchQueueStore.update(appContext) {
+            it.copy(isActive = false, finishedAtMs = System.currentTimeMillis(), summaryText = "تم إلغاء المهمة")
+        }
         separationState = SeparationUiState(isRunning = false, statusText = "تم إلغاء المهمة")
         snackbarMessage = "تم إلغاء المهمة"
-        if (active != null && cfg.isConfigured) {
+        val jid = activeRemote ?: active?.jobId
+        if (jid != null && cfg.isConfigured) {
             viewModelScope.launch {
-                CloudSeparatorClient.cancelJob(cfg.serverUrl, cfg.apiToken, active.jobId)
+                CloudSeparatorClient.cancelJob(cfg.serverUrl, cfg.apiToken, jid)
             }
         }
     }
@@ -491,98 +573,87 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val cfg = cloudConfig
         val isTrimmed = media.durationMs > 2000L && (trimStartMs > 0L || trimEndMs < media.durationMs - 200L)
         val started = System.currentTimeMillis()
-
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US).format(java.util.Date(started))
+        val snap = BatchQueueSnapshot(
+            batchId = UUID.randomUUID().toString().take(8),
+            folderName = "NaqiStudio",
+            serverUrl = cfg.serverUrl,
+            modelId = cfg.selectedModelId,
+            presetId = cfg.selectedPresetId,
+            qualityId = cfg.selectedQualityId,
+            outputFormatId = cfg.selectedOutputFormatId,
+            keepModeId = cfg.selectedKeepModeId,
+            applyDereverb = cfg.applyDereverb,
+            autoSaveToDevice = cfg.autoSaveToDevice,
+            items = listOf(
+                PersistedQueueItem(
+                    id = UUID.randomUUID().toString().take(8),
+                    uriString = media.uriString,
+                    displayName = media.displayName,
+                    hasVideoTrack = media.hasVideoTrack,
+                    trimStartMs = if (isTrimmed) trimStartMs else 0L,
+                    trimEndMs = if (isTrimmed) trimEndMs else null,
+                    statusText = "جاري تجهيز الملف…"
+                )
+            ),
+            isActive = true,
+            startedAtMs = started,
+            currentIndex = 0
+        )
+        lastObservedBatchId = snap.batchId
+        lastObservedBatchActive = true
+        BatchQueueStore.save(appContext, snap)
         separationState = SeparationUiState(
             isRunning = true,
             progress = 0.01f,
             phaseIndex = 0,
             startedAtMs = started,
-            statusText = "جاري تجهيز الملف…"
+            statusText = "شغّال في الخلفية ($stamp)…"
         )
-        activeCloudTask = viewModelScope.launch {
-            runCatching {
-                separateSingleMedia(
-                    media = media,
-                    cfg = cfg,
-                    startMs = if (isTrimmed) trimStartMs else 0L,
-                    endMs = if (isTrimmed) trimEndMs else null
-                ) { upd ->
-                    val safeProgress = maxOf(separationState.progress, upd.progress.coerceIn(0f, 0.99f))
-                    separationState = separationState.copy(
-                        isRunning = true,
-                        progress = safeProgress,
-                        phaseIndex = upd.phaseIndex,
-                        etaSeconds = upd.etaSeconds,
-                        statusText = upd.statusText
-                    )
-                }
-            }.onSuccess { (project, elapsedMs) ->
-                val summary = lastTimingSummary ?: "تم في ${"%.1f".format(elapsedMs / 1000f)} ثانية"
-                separationState = SeparationUiState(isRunning = false, progress = 1f, statusText = summary)
-                snackbarMessage = summary
-                refreshProjectsAndStorage()
-                openProjectInStudio(project)
-            }.onFailure { err ->
-                activeJobStore.clear()
-                val msg = "خطأ: ${err.localizedMessage ?: err.javaClass.simpleName}"
-                separationState = SeparationUiState(isRunning = false, statusText = msg)
-                snackbarMessage = msg
-            }
-        }
+        BatchQueueWorker.enqueue(appContext)
     }
 
     fun startBatchSeparation() {
         if (batchItems.isEmpty()) return
         val cfg = cloudConfig
-        cancelBatchFlag.set(false)
-        val batchStart = System.currentTimeMillis()
+        val started = System.currentTimeMillis()
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US).format(java.util.Date(started))
+        val queued = batchItems.map { item ->
+            PersistedQueueItem(
+                id = UUID.randomUUID().toString().take(8),
+                uriString = item.uriString,
+                displayName = item.displayName,
+                statusText = "في الطابور…"
+            )
+        }
+        val snap = BatchQueueSnapshot(
+            batchId = UUID.randomUUID().toString().take(8),
+            folderName = "NaqiStudio/Batch_$stamp",
+            serverUrl = cfg.serverUrl,
+            modelId = cfg.selectedModelId,
+            presetId = cfg.selectedPresetId,
+            qualityId = cfg.selectedQualityId,
+            outputFormatId = cfg.selectedOutputFormatId,
+            keepModeId = cfg.selectedKeepModeId,
+            applyDereverb = cfg.applyDereverb,
+            autoSaveToDevice = cfg.autoSaveToDevice,
+            items = queued,
+            isActive = true,
+            startedAtMs = started,
+            currentIndex = 0
+        )
+        lastObservedBatchId = snap.batchId
+        lastObservedBatchActive = true
+        BatchQueueStore.save(appContext, snap)
         separationState = SeparationUiState(
             isRunning = true,
             progress = 0.01f,
             phaseIndex = 0,
-            startedAtMs = batchStart,
-            statusText = "بدء الدفعة…"
+            startedAtMs = started,
+            statusText = "بدأت الدفعة (${queued.size} ملفات) — تقدر تقفل التطبيق!"
         )
-
-        activeCloudTask = viewModelScope.launch {
-            val total = batchItems.size
-            var succeeded = 0
-            for (i in batchItems.indices) {
-                if (cancelBatchFlag.get()) break
-                val item = batchItems[i]
-                updateBatchItem(i, BatchStatus.RUNNING)
-                separationState = separationState.copy(
-                    isRunning = true,
-                    progress = i.toFloat() / total,
-                    phaseIndex = 0,
-                    etaSeconds = null,
-                    statusText = "${i + 1}/$total — ${item.displayName}"
-                )
-                runCatching {
-                    val meta = AudioImporter.inspect(appContext, Uri.parse(item.uriString))
-                    separateSingleMedia(meta, cfg, 0L, null) { upd ->
-                        val batchProgress = (i.toFloat() + upd.progress.coerceIn(0f, 1f)) / total
-                        separationState = separationState.copy(
-                            progress = maxOf(separationState.progress, batchProgress),
-                            phaseIndex = upd.phaseIndex,
-                            etaSeconds = upd.etaSeconds,
-                            statusText = "${i + 1}/$total — ${upd.statusText}"
-                        )
-                    }
-                }.onSuccess {
-                    succeeded++
-                    updateBatchItem(i, BatchStatus.DONE)
-                }.onFailure { err ->
-                    activeJobStore.clear()
-                    updateBatchItem(i, BatchStatus.FAILED, err.localizedMessage)
-                }
-            }
-            refreshProjectsAndStorage()
-            val msg = "اكتملت الدفعة: $succeeded/$total"
-            separationState = SeparationUiState(isRunning = false, progress = 1f, statusText = msg)
-            snackbarMessage = msg
-            if (succeeded > 0) selectedTab = 1
-        }
+        snackbarMessage = "الدفعة شغالة في الخلفية — هيبعتلك إشعار لما تخلص"
+        BatchQueueWorker.enqueue(appContext)
     }
 
     private fun updateBatchItem(index: Int, status: BatchStatus, error: String? = null) {
@@ -744,20 +815,24 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val extraWavs = linkedMapOf<String, String>()
         val extraMp3s = linkedMapOf<String, String>()
         coroutineScope {
-            val vDef = async(Dispatchers.IO) {
-                AudioDecodeHelper.ensureWavStem(
-                    appContext, res.vocalsFile, vocWav, workDir, "voc_tmp.f32",
-                    keepRawMp3Path = File(workDir, "vocals_src.mp3"),
-                    onProgress = { p ->
-                        onProgress(CloudProgressUpdate(0.92f + p * 0.06f, 3, "تجهيز الصوت: ${(p * 100).toInt()}%"))
-                    }
-                )
+            val vDef = res.vocalsFile?.let { vf ->
+                async(Dispatchers.IO) {
+                    AudioDecodeHelper.ensureWavStem(
+                        appContext, vf, vocWav, workDir, "voc_tmp.f32",
+                        keepRawMp3Path = File(workDir, "vocals_src.mp3"),
+                        onProgress = { p ->
+                            onProgress(CloudProgressUpdate(0.92f + p * 0.06f, 3, "تجهيز الصوت: ${(p * 100).toInt()}%"))
+                        }
+                    )
+                }
             }
-            val iDef = async(Dispatchers.IO) {
-                AudioDecodeHelper.ensureWavStem(
-                    appContext, res.instrumentalFile, instWav, workDir, "inst_tmp.f32",
-                    keepRawMp3Path = File(workDir, "instrumental_src.mp3")
-                )
+            val iDef = res.instrumentalFile?.let { inf ->
+                async(Dispatchers.IO) {
+                    AudioDecodeHelper.ensureWavStem(
+                        appContext, inf, instWav, workDir, "inst_tmp.f32",
+                        keepRawMp3Path = File(workDir, "instrumental_src.mp3")
+                    )
+                }
             }
             val extrasDef = res.extraStemFiles.map { (stemKey, file) ->
                 async(Dispatchers.IO) {
@@ -769,8 +844,8 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     Triple(stemKey, targetWav.absolutePath, savedMp3?.absolutePath)
                 }
             }
-            vocMp3 = vDef.await()
-            instMp3 = iDef.await()
+            vocMp3 = vDef?.await()
+            instMp3 = iDef?.await()
             for (ed in extrasDef) {
                 val (k, wp, mp) = ed.await()
                 extraWavs[k] = wp
@@ -936,6 +1011,48 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openProjectInStudio(project: StudioProject) {
+        val rawVocFile = File(project.vocalsWavPath)
+        val rawInstFile = File(project.instrumentalWavPath)
+        val needsLazyDecode = (!rawVocFile.exists() && project.mp3VocalsPath?.let { File(it).exists() } == true) ||
+            (!rawInstFile.exists() && project.mp3InstPath?.let { File(it).exists() } == true)
+        if (needsLazyDecode) {
+            snackbarMessage = "جاري تجهيز المسار للاستوديو…"
+            viewModelScope.launch {
+                val prepared = withContext(Dispatchers.IO) {
+                    val dir = (project.projectDir() ?: File(appContext.filesDir, "jobs/${project.id}")).apply { mkdirs() }
+                    val vocTarget = File(dir, "vocals.wav")
+                    val instTarget = File(dir, "instrumental.wav")
+                    val vocSrc = project.mp3VocalsPath?.let { File(it) }?.takeIf { it.exists() }
+                    val instSrc = project.mp3InstPath?.let { File(it) }?.takeIf { it.exists() }
+                    if (!vocTarget.exists() && vocSrc != null) {
+                        AudioDecodeHelper.ensureWavStem(appContext, vocSrc, vocTarget, dir, "voc_l.f32")
+                    }
+                    if (!instTarget.exists() && instSrc != null) {
+                        AudioDecodeHelper.ensureWavStem(appContext, instSrc, instTarget, dir, "inst_l.f32")
+                    }
+                    val extraWavs = project.extraStems.toMutableMap()
+                    for ((k, mp) in project.extraStemsMp3) {
+                        val src = File(mp)
+                        val dst = File(dir, "$k.wav")
+                        if (src.exists() && !dst.exists()) {
+                            AudioDecodeHelper.ensureWavStem(appContext, src, dst, dir, "${k}_l.f32")
+                        }
+                        if (dst.exists()) extraWavs[k] = dst.absolutePath
+                    }
+                    val resolvedVoc = if (vocTarget.exists()) vocTarget.absolutePath else instTarget.absolutePath
+                    val resolvedInst = if (instTarget.exists()) instTarget.absolutePath else vocTarget.absolutePath
+                    project.copy(vocalsWavPath = resolvedVoc, instrumentalWavPath = resolvedInst, extraStems = extraWavs).also {
+                        projectStore.save(it)
+                    }
+                }
+                openProjectInStudioReady(prepared)
+            }
+            return
+        }
+        openProjectInStudioReady(project)
+    }
+
+    private fun openProjectInStudioReady(project: StudioProject) {
         player?.close()
         activeProject = project
         selectedTab = 2
@@ -947,12 +1064,17 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         loopEndMs = null
         stemLevels = emptyMap()
         extraStemPeaks = emptyMap()
-        mixerState = if (project.isJumpcutOnly) {
-            MixerState(vocalsGain = 1f, instrumentalGain = 0f, instrumentalMuted = true)
-        } else if (project.extraStems.isNotEmpty()) {
-            MixerState(stemGains = project.extraStems.keys.associateWith { 1.0f })
-        } else {
-            MixerState()
+        mixerState = when {
+            project.isJumpcutOnly || project.keepModeId == CloudKeepMode.VOCALS.id -> {
+                MixerState(vocalsGain = 1f, instrumentalGain = 0f, instrumentalMuted = true)
+            }
+            project.keepModeId == CloudKeepMode.INSTRUMENTAL.id -> {
+                MixerState(vocalsGain = 0f, vocalsMuted = true, instrumentalGain = 1f)
+            }
+            project.extraStems.isNotEmpty() -> {
+                MixerState(stemGains = project.extraStems.keys.associateWith { 1.0f })
+            }
+            else -> MixerState()
         }
 
         val vocFile = File(project.vocalsWavPath)

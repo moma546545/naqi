@@ -88,17 +88,21 @@ class JobWatchWorker(
             val extraWavs = linkedMapOf<String, String>()
             val extraMp3s = linkedMapOf<String, String>()
             val (vocMp3, instMp3) = coroutineScope {
-                val vDef = async(Dispatchers.IO) {
-                    AudioDecodeHelper.ensureWavStem(
-                        applicationContext, res.vocalsFile, vocWav, workDir, "voc_w.f32",
-                        keepRawMp3Path = File(workDir, "vocals_src.mp3")
-                    )
+                val vDef = res.vocalsFile?.let { vf ->
+                    async(Dispatchers.IO) {
+                        AudioDecodeHelper.ensureWavStem(
+                            applicationContext, vf, vocWav, workDir, "voc_w.f32",
+                            keepRawMp3Path = File(workDir, "vocals_src.mp3")
+                        )
+                    }
                 }
-                val iDef = async(Dispatchers.IO) {
-                    AudioDecodeHelper.ensureWavStem(
-                        applicationContext, res.instrumentalFile, instWav, workDir, "inst_w.f32",
-                        keepRawMp3Path = File(workDir, "instrumental_src.mp3")
-                    )
+                val iDef = res.instrumentalFile?.let { inf ->
+                    async(Dispatchers.IO) {
+                        AudioDecodeHelper.ensureWavStem(
+                            applicationContext, inf, instWav, workDir, "inst_w.f32",
+                            keepRawMp3Path = File(workDir, "instrumental_src.mp3")
+                        )
+                    }
                 }
                 val eDefs = res.extraStemFiles.map { (stemKey, file) ->
                     async(Dispatchers.IO) {
@@ -115,7 +119,7 @@ class JobWatchWorker(
                     extraWavs[k] = wp
                     if (mp != null) extraMp3s[k] = mp
                 }
-                vDef.await() to iDef.await()
+                vDef?.await() to iDef?.await()
             }
 
             if (!origWav.exists()) {

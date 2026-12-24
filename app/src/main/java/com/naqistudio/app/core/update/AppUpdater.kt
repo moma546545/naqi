@@ -9,6 +9,7 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -74,7 +75,16 @@ object AppUpdater {
             setRequestProperty("Connection", "close")
         }
         try {
-            if (conn.responseCode !in 200..299) return@withContext null
+            val code = conn.responseCode
+            if (code == 404) {
+                error("لا يوجد إصدار منشور بعد (أو الريبو Private)")
+            }
+            if (code == 403) {
+                error("تجاوز حد طلبات GitHub — جرّب بعد شوية")
+            }
+            if (code !in 200..299) {
+                error("خطأ من GitHub ($code)")
+            }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val json = JSONObject(body)
             val tag = json.optString("tag_name")
@@ -130,7 +140,7 @@ object AppUpdater {
             val total = conn.contentLengthLong.takeIf { it > 0L } ?: release.sizeBytes
             var done = 0L
             var lastMs = 0L
-            conn.inputStream.use { inp ->
+            BufferedInputStream(conn.inputStream, 128 * 1024).use { inp ->
                 BufferedOutputStream(FileOutputStream(dest), 128 * 1024).use { out ->
                     val buf = ByteArray(128 * 1024)
                     while (true) {

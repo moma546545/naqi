@@ -59,6 +59,10 @@ class CloudConfigTest {
         assertEquals(com.naqistudio.app.ml.cloud.CloudOutputFormat.OGG, com.naqistudio.app.ml.cloud.CloudOutputFormat.fromId("ogg"))
         assertEquals(com.naqistudio.app.ml.cloud.CloudOutputFormat.WAV, com.naqistudio.app.ml.cloud.CloudOutputFormat.fromId("wav"))
         assertEquals(com.naqistudio.app.ml.cloud.CloudOutputFormat.MP3, com.naqistudio.app.ml.cloud.CloudOutputFormat.fromId("nope"))
+
+        assertEquals(com.naqistudio.app.ml.cloud.CloudKeepMode.VOCALS, com.naqistudio.app.ml.cloud.CloudKeepMode.fromId("vocals"))
+        assertEquals(com.naqistudio.app.ml.cloud.CloudKeepMode.INSTRUMENTAL, com.naqistudio.app.ml.cloud.CloudKeepMode.fromId("instrumental"))
+        assertEquals(com.naqistudio.app.ml.cloud.CloudKeepMode.BOTH, com.naqistudio.app.ml.cloud.CloudKeepMode.fromId("bad"))
     }
 
     @Test

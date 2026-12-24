@@ -18,15 +18,16 @@ import java.util.zip.ZipInputStream
 
 data class CloudSeparationResult(
     val jobId: String,
-    val vocalsFile: File,
-    val instrumentalFile: File,
+    val vocalsFile: File?,
+    val instrumentalFile: File?,
     val extraStemFiles: Map<String, File> = emptyMap(),
     val elapsedMs: Long,
     val bpm: Int? = null,
     val musicalKey: String? = null,
     val gpuWaitMs: Long = 0L,
     val downloadMs: Long = 0L,
-    val serverGpuSeconds: Double? = null
+    val serverGpuSeconds: Double? = null,
+    val keepModeId: String = CloudKeepMode.BOTH.id
 )
 
 data class CloudProgressUpdate(
@@ -125,6 +126,7 @@ object CloudSeparatorClient {
         jobId: String,
         workDir: File,
         startedAtMs: Long = System.currentTimeMillis(),
+        keepModeId: String = CloudKeepMode.BOTH.id,
         onProgress: (CloudProgressUpdate) -> Unit = {}
     ): CloudSeparationResult = withContext(Dispatchers.IO) {
         val base = CloudConfig.normalizeServerUrl(serverUrl)
@@ -176,7 +178,7 @@ object CloudSeparatorClient {
                     val gpuDoneMs = System.currentTimeMillis()
                     val label = sizeMb?.let { "تنزيل المسارات (${"%.1f".format(it)} MB)…" } ?: "تنزيل المسارات…"
                     onProgress(CloudProgressUpdate(0.78f, 2, label, null))
-                    val bundle = downloadWithRetry(base, token, jobId, workDir, sizeMb, onProgress)
+                    val bundle = downloadWithRetry(base, token, jobId, workDir, sizeMb, keepModeId, onProgress)
                     val dlDoneMs = System.currentTimeMillis()
                     return@withContext CloudSeparationResult(
                         jobId = jobId,
@@ -188,7 +190,8 @@ object CloudSeparatorClient {
                         musicalKey = keyVal,
                         gpuWaitMs = (gpuDoneMs - startedAtMs).coerceAtLeast(0L),
                         downloadMs = (dlDoneMs - gpuDoneMs).coerceAtLeast(0L),
-                        serverGpuSeconds = serverGpuS
+                        serverGpuSeconds = serverGpuS,
+                        keepModeId = keepModeId
                     )
                 }
                 "failed" -> error(statusJson.optString("error", "فشل الفصل على السيرفر."))
@@ -245,6 +248,7 @@ object CloudSeparatorClient {
             appendField("preset", config.selectedPresetId)
             appendField("quality", config.selectedQualityId)
             appendField("output_format", config.selectedOutputFormatId)
+            appendField("keep_stems", config.selectedKeepModeId)
             append("--$boundary$crlf")
             append("Content-Disposition: form-data; name=\"file\"; filename=\"$safeName\"$crlf")
             append("Content-Type: application/octet-stream$crlf$crlf")
@@ -407,8 +411,8 @@ object CloudSeparatorClient {
     }
 
     private data class DownloadedBundle(
-        val vocalsFile: File,
-        val instrumentalFile: File,
+        val vocalsFile: File?,
+        val instrumentalFile: File?,
         val extraStems: Map<String, File>
     )
 
@@ -418,12 +422,13 @@ object CloudSeparatorClient {
         jobId: String,
         workDir: File,
         expectedSizeMb: Double?,
+        keepModeId: String,
         onProgress: (CloudProgressUpdate) -> Unit
     ): DownloadedBundle {
         var lastError: Throwable? = null
         for (attempt in 1..3) {
             try {
-                return downloadAndExtract(base, token, jobId, workDir, expectedSizeMb, onProgress)
+                return downloadAndExtract(base, token, jobId, workDir, expectedSizeMb, keepModeId, onProgress)
             } catch (e: IOException) {
                 lastError = e
                 if (attempt < 3) {
@@ -441,6 +446,7 @@ object CloudSeparatorClient {
         jobId: String,
         workDir: File,
         expectedSizeMb: Double?,
+        keepModeId: String,
         onProgress: (CloudProgressUpdate) -> Unit
     ): DownloadedBundle {
         val conn = (URL("$base/jobs/$jobId/result").openConnection() as HttpURLConnection).apply {
@@ -525,7 +531,12 @@ object CloudSeparatorClient {
             onProgress(CloudProgressUpdate(0.92f, 3, "اكتمل التنزيل — تجهيز المسارات…", null))
             val vOut = vocalsFile
             val iOut = instFile ?: extraStems["other"]
-            check(vOut != null && iOut != null) { "الرد لا يحتوي على مسارات الصوت والموسيقى." }
+            val hasRequested = when (keepModeId) {
+                CloudKeepMode.VOCALS.id -> vOut != null
+                CloudKeepMode.INSTRUMENTAL.id -> iOut != null
+                else -> (vOut != null && iOut != null) || (vOut != null || iOut != null)
+            }
+            check(hasRequested) { "الرد لا يحتوي على المسار المطلوب." }
             return DownloadedBundle(vOut, iOut, extraStems)
         } finally {
             conn.disconnect()

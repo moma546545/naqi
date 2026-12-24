@@ -54,6 +54,16 @@ enum class CloudOutputFormat(val id: String, val label: String, val hint: String
     }
 }
 
+enum class CloudKeepMode(val id: String, val label: String, val labelEn: String, val hint: String) {
+    BOTH("both", "الصوت + الموسيقى", "Both", "كامل"),
+    VOCALS("vocals", "الصوت فقط", "Vocals Only", "أسرع 50%"),
+    INSTRUMENTAL("instrumental", "الموسيقى فقط", "Music Only", "أسرع 50%");
+
+    companion object {
+        fun fromId(id: String): CloudKeepMode = entries.firstOrNull { it.id == id } ?: BOTH
+    }
+}
+
 @Serializable
 private data class QrPairingPayload(
     val url: String = "",
@@ -67,7 +77,9 @@ data class CloudConfig(
     val applyDereverb: Boolean = false,
     val selectedPresetId: String = CloudPreset.STANDARD.id,
     val selectedQualityId: String = CloudQuality.BALANCED.id,
-    val selectedOutputFormatId: String = CloudOutputFormat.MP3.id
+    val selectedOutputFormatId: String = CloudOutputFormat.MP3.id,
+    val selectedKeepModeId: String = CloudKeepMode.BOTH.id,
+    val autoSaveToDevice: Boolean = true
 ) {
     val isConfigured: Boolean
         get() = normalizeServerUrl(serverUrl).startsWith("https://") ||
@@ -76,6 +88,7 @@ data class CloudConfig(
     val preset: CloudPreset get() = CloudPreset.fromId(selectedPresetId)
     val quality: CloudQuality get() = CloudQuality.fromId(selectedQualityId)
     val outputFormat: CloudOutputFormat get() = CloudOutputFormat.fromId(selectedOutputFormatId)
+    val keepMode: CloudKeepMode get() = CloudKeepMode.fromId(selectedKeepModeId)
 
     companion object {
         const val DEFAULT_CLOUD_MODEL = "mdx23c_instvoc_hq"
@@ -136,7 +149,9 @@ class CloudConfigStore(context: Context) {
             applyDereverb = prefs.getBoolean(KEY_DEREVERB, false),
             selectedPresetId = prefs.getString(KEY_PRESET, CloudPreset.STANDARD.id) ?: CloudPreset.STANDARD.id,
             selectedQualityId = prefs.getString(KEY_QUALITY, CloudQuality.BALANCED.id) ?: CloudQuality.BALANCED.id,
-            selectedOutputFormatId = prefs.getString(KEY_OUTPUT_FMT, CloudOutputFormat.MP3.id) ?: CloudOutputFormat.MP3.id
+            selectedOutputFormatId = prefs.getString(KEY_OUTPUT_FMT, CloudOutputFormat.MP3.id) ?: CloudOutputFormat.MP3.id,
+            selectedKeepModeId = prefs.getString(KEY_KEEP_MODE, CloudKeepMode.BOTH.id) ?: CloudKeepMode.BOTH.id,
+            autoSaveToDevice = prefs.getBoolean(KEY_AUTO_SAVE, true)
         )
     }
 
@@ -148,6 +163,8 @@ class CloudConfigStore(context: Context) {
             .putString(KEY_PRESET, config.selectedPresetId)
             .putString(KEY_QUALITY, config.selectedQualityId)
             .putString(KEY_OUTPUT_FMT, config.selectedOutputFormatId)
+            .putString(KEY_KEEP_MODE, config.selectedKeepModeId)
+            .putBoolean(KEY_AUTO_SAVE, config.autoSaveToDevice)
 
         val cleanToken = config.apiToken.trim()
         if (cleanToken.isEmpty()) {
@@ -215,5 +232,7 @@ class CloudConfigStore(context: Context) {
         private const val KEY_PRESET = "preset_id"
         private const val KEY_QUALITY = "quality_id"
         private const val KEY_OUTPUT_FMT = "output_format_id"
+        private const val KEY_KEEP_MODE = "keep_mode_id"
+        private const val KEY_AUTO_SAVE = "auto_save_device"
     }
 }

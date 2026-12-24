@@ -653,6 +653,114 @@ def run_ensemble_parallel(in_path: Path, out_dir: Path, quality_key: str, job_id
     return out_map
 
 
+_SPLIT_MODELS = frozenset({"mel_band_roformer", "bs_roformer_317", "karaoke_becruily"})
+
+
+def stitch_wav_halves(path_a: Path, path_b: Path, out_path: Path, mid_frame: int, ov_frames: int) -> Path:
+    """Seamlessly stitches two overlapping separated halves using a 2s cosine crossfade
+    centered away from both chunk edges, preserving exact original length and zero clicks.
+    """
+    a, sr_a = sf.read(str(path_a), dtype="float32", always_2d=True)
+    b, sr_b = sf.read(str(path_b), dtype="float32", always_2d=True)
+    if sr_a != sr_b or len(a) < mid_frame or len(b) < ov_frames:
+        return path_a
+    half_cf = max(1, ov_frames // 3)
+    a_start = max(0, mid_frame - half_cf)
+    b_start = max(0, ov_frames - half_cf)
+    max_cf = min(2 * half_cf, len(a) - a_start, len(b) - b_start)
+    if max_cf <= 1:
+        merged = np.concatenate([a[:mid_frame], b[ov_frames:]], axis=0)
+    else:
+        t = np.linspace(0.0, 1.0, max_cf, dtype=np.float32)[:, None]
+        w_b = 0.5 - 0.5 * np.cos(np.pi * t)
+        w_a = 1.0 - w_b
+        cross = a[a_start:a_start + max_cf] * w_a + b[b_start:b_start + max_cf] * w_b
+        merged = np.concatenate([a[:a_start], cross, b[b_start + max_cf:]], axis=0)
+    peak = float(np.max(np.abs(merged))) if merged.size else 0.0
+    if peak > 0.98:
+        merged *= 0.96 / peak
+    info_a = sf.info(str(path_a))
+    subtype = info_a.subtype if info_a.subtype in ("PCM_16", "PCM_24") else "PCM_16"
+    sf.write(str(out_path), merged, sr_a, subtype=subtype)
+    return out_path
+
+
+def run_split_parallel_t4x2(
+    model_filename: str,
+    in_path: Path,
+    out_dir: Path,
+    quality_key: str,
+    job_id: str,
+    stage_base: float,
+    stage_span: float,
+    cleanup_list: list[Path],
+) -> tuple[dict[str, Path], str]:
+    """Splits a heavy song (>=60s) in half across Kaggle's 2x Tesla T4 GPUs in parallel,
+    cutting RoFormer separation time nearly in half with a seamless 2s cosine crossfade.
+    """
+    data, sr = sf.read(str(in_path), dtype="float32", always_2d=True)
+    n_frames = len(data)
+    mid_frame = n_frames // 2
+    ov_frames = int(3.0 * sr)
+    info = sf.info(str(in_path))
+    subtype = info.subtype if info.subtype in ("PCM_16", "PCM_24") else "PCM_16"
+
+    half_a_path = out_dir / "_split_half_a.wav"
+    half_b_path = out_dir / "_split_half_b.wav"
+    dir_a = out_dir / "split_a"
+    dir_b = out_dir / "split_b"
+    dir_a.mkdir(exist_ok=True)
+    dir_b.mkdir(exist_ok=True)
+    sf.write(str(half_a_path), data[:mid_frame + ov_frames], sr, subtype=subtype)
+    sf.write(str(half_b_path), data[mid_frame - ov_frames:], sr, subtype=subtype)
+    cleanup_list.extend([half_a_path, half_b_path])
+
+    profile = QUALITY_PARAMS.get(quality_key, QUALITY_PARAMS["balanced"])
+    print(f"[JOB {job_id}] T4x2 Split-Parallel ON: half A (GPU0) + half B (GPU1) | {n_frames / sr:.1f}s", flush=True)
+    env1 = dict(os.environ)
+    env1["CUDA_VISIBLE_DEVICES"] = "1"
+    proc1 = subprocess.Popen(
+        [sys.executable, str(WORKER_SCRIPT), model_filename, str(half_b_path), str(dir_b), MODEL_CACHE_DIR, json.dumps(profile)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env1,
+    )
+    outs_a, used_profile = separate_with_oom_fallback(
+        model_filename, half_a_path, dir_a, quality_key, job_id, "WAV",
+        stage_base=stage_base, stage_span=stage_span,
+    )
+    stdout1, stderr1 = proc1.communicate()
+    outs_b: list[Path] = []
+    if proc1.returncode == 0:
+        for line in stdout1.splitlines():
+            if line.startswith("NAQI_OUT_JSON="):
+                outs_b = [Path(x) for x in json.loads(line[len("NAQI_OUT_JSON="):])]
+    else:
+        print(f"[JOB {job_id}] GPU1 half-B failed (rc={proc1.returncode}); finishing half-B on GPU0: {stderr1[-240:]}", flush=True)
+        outs_b, _ = separate_with_oom_fallback(
+            model_filename, half_b_path, dir_b, used_profile, job_id, "WAV",
+            stage_base=stage_base + stage_span * 0.5, stage_span=stage_span * 0.5,
+        )
+    cleanup_list.extend(outs_a + outs_b)
+
+    def _classify_pair(paths: list[Path]) -> dict[str, Path]:
+        m: dict[str, Path] = {}
+        for p in paths:
+            if not p.exists():
+                continue
+            k = classify_stem_name(p.name)
+            if k and k not in m:
+                m[k] = p
+        return normalize_two_stem_map(m, paths)
+
+    map_a = _classify_pair(outs_a)
+    map_b = _classify_pair(outs_b)
+    if "vocals" not in map_a or "instrumental" not in map_a or "vocals" not in map_b or "instrumental" not in map_b:
+        raise RuntimeError("Split-parallel stems incomplete")
+    stitched: dict[str, Path] = {}
+    for k in ("vocals", "instrumental"):
+        stitched[k] = stitch_wav_halves(map_a[k], map_b[k], out_dir / f"{k}_split.wav", mid_frame, ov_frames)
+    return stitched, used_profile
+
+
 def process_job_worker(
     job_id: str,
     in_path: Path,
@@ -661,6 +769,7 @@ def process_job_worker(
     quality_key: str,
     apply_dereverb: bool,
     output_format: str = "mp3",
+    keep_stems: str = "both",
 ) -> None:
     job_dir = in_path.parent
     out_dir = job_dir / "out"
@@ -721,47 +830,67 @@ def process_job_worker(
                 stems_map = run_ensemble_parallel(sep_input, out_dir, quality_key, job_id, all_resolved)
                 print(f"[JOB {job_id}] Ensemble finished in {time.time() - t_sep:.1f}s | stems={list(stems_map.keys())}", flush=True)
             else:
-                try:
-                    resolved_outputs, used_profile = separate_with_oom_fallback(
-                        spec["filename"], sep_input, out_dir, quality_key, job_id, sep_fmt,
-                        stage_base=0.04, stage_span=sep_span,
-                    )
-                except Exception as exc:
-                    if effective_model_id == "karaoke_becruily":
-                        print(f"[JOB {job_id}] karaoke_becruily unavailable ({exc}); falling back to Inst_HQ_5", flush=True)
+                used_split = False
+                if GPU_COUNT >= 2 and not is_multi_stem and effective_model_id in _SPLIT_MODELS:
+                    dur_s = 0.0
+                    try:
+                        info_s = sf.info(str(sep_input))
+                        dur_s = float(info_s.duration)
+                    except Exception:
+                        pass
+                    if dur_s >= 60.0:
+                        try:
+                            stems_map, used_profile = run_split_parallel_t4x2(
+                                spec["filename"], sep_input, out_dir, quality_key, job_id,
+                                stage_base=0.04, stage_span=sep_span, cleanup_list=all_resolved,
+                            )
+                            used_split = True
+                            print(f"[JOB {job_id}] T4x2 Split finished in {time.time() - t_sep:.1f}s | model={effective_model_id} | dur={dur_s:.1f}s", flush=True)
+                        except Exception as split_exc:
+                            print(f"[JOB {job_id}] T4x2 Split skipped ({split_exc}); running single-GPU", flush=True)
+
+                if not used_split:
+                    try:
                         resolved_outputs, used_profile = separate_with_oom_fallback(
-                            SUPPORTED_MODELS["inst_hq_5"]["filename"], sep_input, out_dir, quality_key, job_id, sep_fmt,
+                            spec["filename"], sep_input, out_dir, quality_key, job_id, sep_fmt,
                             stage_base=0.04, stage_span=sep_span,
                         )
+                    except Exception as exc:
+                        if effective_model_id == "karaoke_becruily":
+                            print(f"[JOB {job_id}] karaoke_becruily unavailable ({exc}); falling back to Inst_HQ_5", flush=True)
+                            resolved_outputs, used_profile = separate_with_oom_fallback(
+                                SUPPORTED_MODELS["inst_hq_5"]["filename"], sep_input, out_dir, quality_key, job_id, sep_fmt,
+                                stage_base=0.04, stage_span=sep_span,
+                            )
+                        else:
+                            raise
+                    all_resolved.extend(resolved_outputs)
+                    print(
+                        f"[JOB {job_id}] Separation took {time.time() - t_sep:.1f}s "
+                        f"| model={effective_model_id} | profile={used_profile} | fmt={output_format} | keep={keep_stems} | outputs={[str(p) for p in resolved_outputs]}",
+                        flush=True,
+                    )
+                    for p in resolved_outputs:
+                        if not p.exists():
+                            continue
+                        key = classify_stem_name(p.name)
+                        if key and key not in stems_map:
+                            stems_map[key] = p
+
+                    if is_multi_stem:
+                        if "vocals" not in stems_map or len(stems_map) < 3:
+                            raise RuntimeError(f"Expected multi-stems, got: {[str(p) for p in resolved_outputs]}")
+                        non_vocals = [p for k, p in stems_map.items() if k != "vocals" and k != "instrumental"]
+                        if "instrumental" not in stems_map:
+                            inst_mix = mix_instrumental_with_ffmpeg(non_vocals, out_dir / "instrumental_mix.wav", _bitrate_for_quality(used_profile))
+                            if inst_mix is not None:
+                                stems_map["instrumental"] = inst_mix
                     else:
-                        raise
-                all_resolved.extend(resolved_outputs)
-                print(
-                    f"[JOB {job_id}] Separation took {time.time() - t_sep:.1f}s "
-                    f"| model={effective_model_id} | profile={used_profile} | fmt={output_format} | outputs={[str(p) for p in resolved_outputs]}",
-                    flush=True,
-                )
-                for p in resolved_outputs:
-                    if not p.exists():
-                        continue
-                    key = classify_stem_name(p.name)
-                    if key and key not in stems_map:
-                        stems_map[key] = p
+                        normalize_two_stem_map(stems_map, resolved_outputs)
+                        if "vocals" not in stems_map or "instrumental" not in stems_map:
+                            raise RuntimeError(f"Expected 2 stems, got: {[str(p) for p in resolved_outputs]}")
 
-                if is_multi_stem:
-                    if "vocals" not in stems_map or len(stems_map) < 3:
-                        raise RuntimeError(f"Expected multi-stems, got: {[str(p) for p in resolved_outputs]}")
-                    non_vocals = [p for k, p in stems_map.items() if k != "vocals" and k != "instrumental"]
-                    if "instrumental" not in stems_map:
-                        inst_mix = mix_instrumental_with_ffmpeg(non_vocals, out_dir / "instrumental_mix.wav", _bitrate_for_quality(used_profile))
-                        if inst_mix is not None:
-                            stems_map["instrumental"] = inst_mix
-                else:
-                    normalize_two_stem_map(stems_map, resolved_outputs)
-                    if "vocals" not in stems_map or "instrumental" not in stems_map:
-                        raise RuntimeError(f"Expected 2 stems, got: {[str(p) for p in resolved_outputs]}")
-
-            if effective_dereverb and "vocals" in stems_map:
+            if effective_dereverb and "vocals" in stems_map and keep_stems != "instrumental":
                 set_job(job_id, status="dereverb", progress=76.0, step_text="", eta_s=None)
                 t_dr = time.time()
                 stems_map["vocals"] = run_dereverb_pass(
@@ -778,6 +907,14 @@ def process_job_worker(
 
         set_job(job_id, status="packing", progress=97.0, step_text="", eta_s=None)
         t_pack = time.time()
+        # Keep only requested stem(s) — cuts encode, download, decode & storage in half!
+        if not is_multi_stem and keep_stems == "vocals" and "vocals" in stems_map:
+            selected_map = {"vocals": stems_map["vocals"]}
+        elif not is_multi_stem and keep_stems == "instrumental" and "instrumental" in stems_map:
+            selected_map = {"instrumental": stems_map["instrumental"]}
+        else:
+            selected_map = stems_map
+        stems_map = selected_map
         final_stems: dict[str, Path] = {}
         existing_items = [(k, p) for k, p in stems_map.items() if p.exists()]
         with ThreadPoolExecutor(max_workers=min(4, max(1, len(existing_items)))) as pool:
@@ -855,7 +992,7 @@ def health():
         "gpus": GPU_COUNT,
         "cuda": cuda_ok,
         "async_jobs": True,
-        "features": ["ensemble", "karaoke_pro", "key_bpm", "whisper_srt"],
+        "features": ["ensemble", "split_t4x2", "keep_stems", "karaoke_pro", "key_bpm", "whisper_srt"],
         "presets": list(PRESET_CONFIGS.keys()),
         "qualities": ["fast", "balanced", "quality"],
         "models": [{"id": k, "label": v["label"]} for k, v in SUPPORTED_MODELS.items()],
@@ -934,6 +1071,7 @@ async def create_job(
     preset: str = Form("standard"),
     quality: str = Form("balanced"),
     output_format: str = Form("mp3"),
+    keep_stems: str = Form("both"),
     authorization: str | None = Header(default=None),
 ):
     verify_token(authorization)
@@ -946,6 +1084,9 @@ async def create_job(
     out_fmt = output_format.strip().lower()
     if out_fmt not in ("mp3", "flac", "m4a", "ogg", "wav"):
         out_fmt = "mp3"
+    keep_key = keep_stems.strip().lower()
+    if keep_key not in ("both", "vocals", "instrumental"):
+        keep_key = "both"
     if preset_id == "standard" and model_id not in SUPPORTED_MODELS:
         raise HTTPException(status_code=400, detail=f"Unsupported model_id: {model_id}")
 
@@ -978,7 +1119,7 @@ async def create_job(
 
     print(
         f"[JOB {job_id}] Queued ({total_written / 1048576:.2f} MB) "
-        f"| preset={preset_id} | model={model_id} | quality={quality_key} | fmt={out_fmt} | dereverb={apply_dereverb}",
+        f"| preset={preset_id} | model={model_id} | quality={quality_key} | fmt={out_fmt} | keep={keep_key} | dereverb={apply_dereverb}",
         flush=True,
     )
     with _jobs_lock:
@@ -997,7 +1138,7 @@ async def create_job(
 
     threading.Thread(
         target=process_job_worker,
-        args=(job_id, in_path, model_id, preset_id, quality_key, apply_dereverb, out_fmt),
+        args=(job_id, in_path, model_id, preset_id, quality_key, apply_dereverb, out_fmt, keep_key),
         daemon=True,
     ).start()
 

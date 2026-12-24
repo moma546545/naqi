@@ -249,6 +249,7 @@ class SeparatorService:
         preset_id: str = "standard",
         quality_key: str = "balanced",
         output_format: str = "mp3",
+        keep_stems: str = "both",
     ) -> bytes:
         preset = PRESET_CONFIGS.get(preset_id, PRESET_CONFIGS["standard"])
         eff_model_id = preset["model_id"] or model_id
@@ -302,7 +303,7 @@ class SeparatorService:
                 if "vocals" not in stems_map or "instrumental" not in stems_map:
                     raise RuntimeError(f"Expected 2 stems, got: {[str(p) for p in resolved]}")
 
-            if eff_dereverb and "vocals" in stems_map:
+            if eff_dereverb and "vocals" in stems_map and keep_stems != "instrumental":
                 for candidate in (DEREVERB_MODEL, DEREVERB_FALLBACK):
                     try:
                         sub = out_dir / "dereverb"
@@ -316,6 +317,11 @@ class SeparatorService:
                             break
                     except Exception as exc:
                         print(f"Dereverb candidate {candidate} skipped: {exc}")
+
+            if not is_multi and keep_stems == "vocals" and "vocals" in stems_map:
+                stems_map = {"vocals": stems_map["vocals"]}
+            elif not is_multi and keep_stems == "instrumental" and "instrumental" in stems_map:
+                stems_map = {"instrumental": stems_map["instrumental"]}
 
             bitrate = {"fast": "128k", "balanced": "192k", "quality": "320k"}.get(used_profile, "192k")
             opus_br = {"fast": "96k", "balanced": "128k", "quality": "192k"}.get(used_profile, "128k")
@@ -391,6 +397,7 @@ def web_app():
         preset: str = Form("standard"),
         quality: str = Form("balanced"),
         output_format: str = Form("mp3"),
+        keep_stems: str = Form("both"),
         authorization: str | None = Header(default=None),
     ):
         """Async job route matching `kaggle_server.py` (uses Modal FunctionCall)."""
@@ -398,6 +405,7 @@ def web_app():
         preset_id = preset.strip().lower() if preset.strip().lower() in PRESET_CONFIGS else "standard"
         quality_key = quality.strip().lower() if quality.strip().lower() in ("fast", "balanced", "quality") else "balanced"
         out_fmt = output_format.strip().lower() if output_format.strip().lower() in ("mp3", "flac", "m4a", "ogg", "wav") else "mp3"
+        keep_key = keep_stems.strip().lower() if keep_stems.strip().lower() in ("both", "vocals", "instrumental") else "both"
         if preset_id == "standard" and model_id not in SUPPORTED_MODELS:
             raise HTTPException(status_code=400, detail=f"Unsupported model_id: {model_id}")
 
@@ -416,7 +424,7 @@ def web_app():
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
         suffix = Path(file.filename or "input.wav").suffix.lower() or ".wav"
-        call = SeparatorService().run_separation.spawn(b"".join(chunks), suffix, model_id, apply_dereverb, preset_id, quality_key, out_fmt)
+        call = SeparatorService().run_separation.spawn(b"".join(chunks), suffix, model_id, apply_dereverb, preset_id, quality_key, out_fmt, keep_key)
         return {"job_id": call.object_id, "status": "queued"}
 
     @api.get("/jobs/{job_id}")
@@ -460,12 +468,14 @@ def web_app():
         preset: str = Form("standard"),
         quality: str = Form("balanced"),
         output_format: str = Form("mp3"),
+        keep_stems: str = Form("both"),
         authorization: str | None = Header(default=None),
     ):
         verify_token(authorization)
         preset_id = preset.strip().lower() if preset.strip().lower() in PRESET_CONFIGS else "standard"
         quality_key = quality.strip().lower() if quality.strip().lower() in ("fast", "balanced", "quality") else "balanced"
         out_fmt = output_format.strip().lower() if output_format.strip().lower() in ("mp3", "flac", "m4a", "ogg", "wav") else "mp3"
+        keep_key = keep_stems.strip().lower() if keep_stems.strip().lower() in ("both", "vocals", "instrumental") else "both"
         if preset_id == "standard" and model_id not in SUPPORTED_MODELS:
             raise HTTPException(status_code=400, detail=f"Unsupported model_id: {model_id}")
 
@@ -477,7 +487,7 @@ def web_app():
             raise HTTPException(status_code=413, detail="File exceeds 120 MB limit.")
 
         suffix = Path(file.filename or "input.wav").suffix.lower() or ".wav"
-        zip_bytes = SeparatorService().run_separation.remote(data, suffix, model_id, apply_dereverb, preset_id, quality_key, out_fmt)
+        zip_bytes = SeparatorService().run_separation.remote(data, suffix, model_id, apply_dereverb, preset_id, quality_key, out_fmt, keep_key)
         return Response(
             content=zip_bytes,
             media_type="application/zip",
