@@ -41,6 +41,7 @@ object AudioImporter {
 
             val mimeType = contentResolver.getType(uri) ?: "application/octet-stream"
             var durationMs = 0L
+            var videoDurationMs = 0L
             var sampleRateHz: Int? = null
             var channelCount: Int? = null
             var hasVideoTrack = false
@@ -53,6 +54,9 @@ object AudioImporter {
                     val trackMime = format.getString(MediaFormat.KEY_MIME) ?: continue
                     if (trackMime.startsWith("video/")) {
                         hasVideoTrack = true
+                        if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                            videoDurationMs = maxOf(videoDurationMs, format.getLong(MediaFormat.KEY_DURATION) / 1000L)
+                        }
                     } else if (trackMime.startsWith("audio/") && sampleRateHz == null) {
                         if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             sampleRateHz = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -65,6 +69,7 @@ object AudioImporter {
                         }
                     }
                 }
+                if (videoDurationMs > durationMs) durationMs = videoDurationMs
             } finally {
                 extractor.release()
             }

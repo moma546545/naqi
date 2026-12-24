@@ -78,8 +78,8 @@ object OggOpusExporter {
                                 sawInputEos = true
                             } else {
                                 val targetMaxBytes = if (needResample) {
-                                    // Leave headroom for resampler rounding (+1 frame) so we never clip the tail.
-                                    (((inBuf.remaining() - bytesPerFrame * 4).coerceAtLeast(bytesPerFrame) * header.sampleRateHz.toLong()) / OPUS_SAMPLE_RATE).toInt()
+                                    // Generous headroom for resampler rounding so chunks NEVER silently clip trailing frames.
+                                    (((inBuf.remaining() - bytesPerFrame * 24).coerceAtLeast(bytesPerFrame) * header.sampleRateHz.toLong()) / OPUS_SAMPLE_RATE).toInt()
                                 } else {
                                     inBuf.remaining()
                                 }

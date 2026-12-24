@@ -15,6 +15,13 @@ How to run on Kaggle:
 2. Session options: Accelerator = GPU T4 x2 (or GPU T4), Internet = ON
 3. Paste this entire file into ONE cell and click Run!
 4. Scan the printed QR Code (or copy URL & Token) inside Naqi Studio Settings.
+
+Headless mode (close browser & PC, still keep server alive up to 12h!):
+- Set `NTFY_TOPIC = "naqi-<long-random-secret>"` below (free, zero card, zero signup — ntfy.sh).
+- Open `https://ntfy.sh/naqi-<long-random-secret>` on your phone (or the free ntfy app).
+- In Kaggle click: Save Version -> Save & Run All (Commit).
+- When the server starts, URL & Token are pushed straight to your phone!
+- Auto-shuts down cleanly after `IDLE_SHUTDOWN_MINUTES` (default 45m) of no requests to save your 30h/week quota.
 """
 
 import gc
@@ -86,6 +93,10 @@ print(f"CUDA available: {cuda_ok} | GPUs: {GPU_COUNT} | Device: {torch.cuda.get_
 print(f"ORT providers: {ort.get_available_providers()}")
 
 API_TOKEN = os.environ.get("NAQI_API_TOKEN") or secrets.token_urlsafe(24)
+# Optional headless pairing push via free ntfy.sh (no card/signup). Use a long random name!
+NTFY_TOPIC = os.environ.get("NAQI_NTFY_TOPIC", "").strip()
+# Automatically stop the server after N idle minutes (0 disables) to save Kaggle's 30h/week GPU quota.
+IDLE_SHUTDOWN_MINUTES = int(os.environ.get("NAQI_IDLE_MINUTES", "45"))
 MODEL_CACHE_DIR = "/tmp/naqi_models"
 JOBS_DIR = Path("/tmp/naqi_jobs")
 Path(MODEL_CACHE_DIR).mkdir(parents=True, exist_ok=True)
@@ -656,14 +667,17 @@ def run_ensemble_parallel(in_path: Path, out_dir: Path, quality_key: str, job_id
 _SPLIT_MODELS = frozenset({"mel_band_roformer", "bs_roformer_317", "karaoke_becruily"})
 
 
-def stitch_wav_halves(path_a: Path, path_b: Path, out_path: Path, mid_frame: int, ov_frames: int) -> Path:
+def stitch_wav_halves(path_a: Path, path_b: Path, out_path: Path, mid_frame: int, ov_frames: int, expected_frames: int | None = None) -> Path:
     """Seamlessly stitches two overlapping separated halves using a 2s cosine crossfade
     centered away from both chunk edges, preserving exact original length and zero clicks.
+    Raises instead of silently returning half the song if durations or sample rates mismatch.
     """
     a, sr_a = sf.read(str(path_a), dtype="float32", always_2d=True)
     b, sr_b = sf.read(str(path_b), dtype="float32", always_2d=True)
     if sr_a != sr_b or len(a) < mid_frame or len(b) < ov_frames:
-        return path_a
+        raise RuntimeError(
+            f"Split-half mismatch: sr=({sr_a},{sr_b}) len_a={len(a)} len_b={len(b)} mid={mid_frame} ov={ov_frames}"
+        )
     half_cf = max(1, ov_frames // 3)
     a_start = max(0, mid_frame - half_cf)
     b_start = max(0, ov_frames - half_cf)
@@ -676,6 +690,8 @@ def stitch_wav_halves(path_a: Path, path_b: Path, out_path: Path, mid_frame: int
         w_a = 1.0 - w_b
         cross = a[a_start:a_start + max_cf] * w_a + b[b_start:b_start + max_cf] * w_b
         merged = np.concatenate([a[:a_start], cross, b[b_start + max_cf:]], axis=0)
+    if expected_frames is not None and abs(len(merged) - expected_frames) > int(0.5 * sr_a):
+        raise RuntimeError(f"Stitched length mismatch: got {len(merged)} vs expected {expected_frames} frames")
     peak = float(np.max(np.abs(merged))) if merged.size else 0.0
     if peak > 0.98:
         merged *= 0.96 / peak
@@ -757,7 +773,9 @@ def run_split_parallel_t4x2(
         raise RuntimeError("Split-parallel stems incomplete")
     stitched: dict[str, Path] = {}
     for k in ("vocals", "instrumental"):
-        stitched[k] = stitch_wav_halves(map_a[k], map_b[k], out_dir / f"{k}_split.wav", mid_frame, ov_frames)
+        stitched[k] = stitch_wav_halves(
+            map_a[k], map_b[k], out_dir / f"{k}_split.wav", mid_frame, ov_frames, expected_frames=n_frames
+        )
     return stitched, used_profile
 
 
@@ -905,6 +923,21 @@ def process_job_worker(
             cleanup_job_dir(job_dir)
             return
 
+        # Universal duration integrity check so a truncated stem is NEVER silently returned!
+        try:
+            in_dur_s = float(sf.info(str(sep_input)).duration)
+            for sk, sp in list(stems_map.items()):
+                if sp.exists():
+                    out_dur_s = float(sf.info(str(sp)).duration)
+                    if in_dur_s > 5.0 and out_dur_s < in_dur_s - max(2.0, in_dur_s * 0.03):
+                        raise RuntimeError(
+                            f"Output stem '{sk}' truncated: got {out_dur_s:.1f}s vs input {in_dur_s:.1f}s"
+                        )
+        except RuntimeError:
+            raise
+        except Exception as dur_exc:
+            print(f"[JOB {job_id}] Duration check skipped: {dur_exc}", flush=True)
+
         set_job(job_id, status="packing", progress=97.0, step_text="", eta_s=None)
         t_pack = time.time()
         # Keep only requested stem(s) — cuts encode, download, decode & storage in half!
@@ -973,6 +1006,30 @@ def process_job_worker(
 
 
 app = FastAPI(title="Naqi Studio Kaggle GPU Backend")
+
+_activity_lock = threading.Lock()
+_last_activity_ts = time.time()
+_active_requests = 0
+
+
+def _touch_activity() -> None:
+    global _last_activity_ts
+    with _activity_lock:
+        _last_activity_ts = time.time()
+
+
+@app.middleware("http")
+async def _track_activity_middleware(request, call_next):
+    global _active_requests
+    with _activity_lock:
+        _active_requests += 1
+        _last_activity_ts = time.time()
+    try:
+        return await call_next(request)
+    finally:
+        with _activity_lock:
+            _active_requests = max(0, _active_requests - 1)
+            _last_activity_ts = time.time()
 
 
 def verify_token(authorization: str | None) -> None:
@@ -1452,6 +1509,77 @@ def _ttl_reaper_loop() -> None:
 threading.Thread(target=_ttl_reaper_loop, daemon=True).start()
 
 
+def _send_ntfy(title: str, message: str, tags: str = "musical_note") -> bool:
+    """Sends a free no-card push notification via ntfy.sh when NTFY_TOPIC is configured."""
+    if not NTFY_TOPIC:
+        return False
+    import urllib.request
+
+    topic = NTFY_TOPIC.strip().lstrip("/")
+    if not topic:
+        return False
+    try:
+        req = urllib.request.Request(
+            url=f"https://ntfy.sh/{topic}",
+            data=message.encode("utf-8"),
+            method="POST",
+            headers={
+                "Title": title,
+                "Tags": tags,
+                "Priority": "default",
+                "Content-Type": "text/plain; charset=utf-8",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            ok = 200 <= resp.status < 300
+        print(f"[NTFY] Push sent to '{topic}' (ok={ok})", flush=True)
+        return ok
+    except Exception as exc:
+        print(f"[NTFY] Push failed: {exc}", flush=True)
+        return False
+
+
+def _has_active_jobs() -> bool:
+    with _jobs_lock:
+        return any(j.get("status") not in ("done", "failed", "cancelled") for j in _jobs.values())
+
+
+def _start_idle_shutdown_watcher(proc: subprocess.Popen, stop_reason_flag: list[str]) -> None:
+    if IDLE_SHUTDOWN_MINUTES <= 0:
+        print("[IDLE] Auto-shutdown disabled (NAQI_IDLE_MINUTES=0).", flush=True)
+        return
+    timeout_s = IDLE_SHUTDOWN_MINUTES * 60
+
+    def _watch() -> None:
+        while proc.poll() is None:
+            time.sleep(30)
+            with _activity_lock:
+                active_req = _active_requests
+                idle_for = time.time() - _last_activity_ts
+            if active_req > 0 or _has_active_jobs():
+                _touch_activity()
+                continue
+            if idle_for >= timeout_s:
+                stop_reason_flag.append(f"idle_{IDLE_SHUTDOWN_MINUTES}m")
+                print(
+                    f"\n[IDLE] No activity for {IDLE_SHUTDOWN_MINUTES} min — "
+                    "stopping tunnel & server cleanly to save Kaggle GPU quota.",
+                    flush=True,
+                )
+                _send_ntfy(
+                    "Naqi Server Stopped",
+                    f"Stopped automatically after {IDLE_SHUTDOWN_MINUTES} min idle to save your Kaggle GPU quota.",
+                    tags="zzz",
+                )
+                proc.terminate()
+                time.sleep(5)
+                if proc.poll() is None:
+                    proc.kill()
+                break
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
 def show_pairing_qr(public_url: str, api_token: str) -> None:
     payload = json.dumps({"url": public_url, "token": api_token}, separators=(",", ":"))
     qr = qrcode.QRCode(border=2, box_size=6)
@@ -1514,28 +1642,47 @@ tunnel = subprocess.Popen(
 
 url_pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 public_url = None
+stop_reason: list[str] = []
 assert tunnel.stdout is not None
+_touch_activity()
+_start_idle_shutdown_watcher(tunnel, stop_reason)
 try:
     for line in tunnel.stdout:
         m = url_pattern.search(line)
         if m and public_url is None:
             public_url = m.group(0)
+            _touch_activity()
             print("\n" + "=" * 64, flush=True)
             print("  NAQI STUDIO — KAGGLE GPU SERVER READY! (Turbo v3 T4x2 + Ensemble + SRT)", flush=True)
             print("=" * 64, flush=True)
             print(f"  Server URL : {public_url}", flush=True)
             print(f"  API Token  : {API_TOKEN}", flush=True)
             print(f"  CUDA GPUs  : {GPU_COUNT} ({cuda_ok})", flush=True)
+            print(f"  Auto-Off   : {IDLE_SHUTDOWN_MINUTES} min idle (0 = off)", flush=True)
+            print(f"  ntfy Push  : {NTFY_TOPIC or 'disabled (set NTFY_TOPIC)'}", flush=True)
             print(f"  Models     : {', '.join(SUPPORTED_MODELS.keys())}", flush=True)
             print("=" * 64, flush=True)
             show_pairing_qr(public_url, API_TOKEN)
-            print("  Keep this cell running while using the app.\n", flush=True)
+            if NTFY_TOPIC:
+                qr_json = json.dumps({"url": public_url, "token": API_TOKEN}, separators=(",", ":"))
+                push_body = (
+                    f"URL: {public_url}\n"
+                    f"Token: {API_TOKEN}\n"
+                    f"GPUs: {GPU_COUNT} (CUDA={cuda_ok}) | Auto-off: {IDLE_SHUTDOWN_MINUTES}m idle\n\n"
+                    f"{qr_json}"
+                )
+                threading.Thread(
+                    target=_send_ntfy,
+                    args=("Naqi GPU Server Ready", push_body, "rocket"),
+                    daemon=True,
+                ).start()
+            print("  Keep this cell running (or use Save & Run All Commit + NTFY_TOPIC).\n", flush=True)
             threading.Thread(target=_prewarm_default_model, daemon=True).start()
         elif public_url is None:
             low = line.lower()
             if any(k in low for k in ("err", "failed", "unable", "timeout", "denied")):
                 print(f"[cloudflared] {line.strip()}", flush=True)
-    if public_url is None:
+    if public_url is None and not stop_reason:
         rc = tunnel.wait(timeout=5)
         print(f"[cloudflared] Tunnel exited early (code={rc}) without returning a URL.", flush=True)
 except KeyboardInterrupt:

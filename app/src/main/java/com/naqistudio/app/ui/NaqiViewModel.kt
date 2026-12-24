@@ -52,6 +52,11 @@ import com.naqistudio.app.ml.cloud.CloudProgressUpdate
 import com.naqistudio.app.ml.cloud.CloudSeparatorClient
 import com.naqistudio.app.ml.cloud.PersistedQueueItem
 import com.naqistudio.app.ml.cloud.QueueItemStatus
+import com.naqistudio.app.ml.offline.OfflineConfig
+import com.naqistudio.app.ml.offline.OfflineMdxSeparator
+import com.naqistudio.app.ml.offline.OfflineModelCatalog
+import com.naqistudio.app.ml.offline.OfflineModelSpec
+import com.naqistudio.app.ml.offline.OfflineModelStore
 import com.naqistudio.app.ml.vad.GapDetectionMode
 import com.naqistudio.app.ml.vad.GapDetectorConfig
 import com.naqistudio.app.ml.vad.GapHistory
@@ -79,6 +84,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     private val projectStore = ProjectStore(File(app.filesDir, "projects"))
     private val appSettingsStore = AppSettingsStore(app)
     private val cloudConfigStore = CloudConfigStore(app)
+    private val offlineStore = OfflineModelStore(app)
     private val activeJobStore = ActiveJobStore(app)
 
     var selectedTab by mutableIntStateOf(0)
@@ -97,8 +103,23 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         private set
     private val cancelBatchFlag = AtomicBoolean(false)
     private var activeCloudTask: Job? = null
+    private var offlineDownloadJob: Job? = null
 
     var cloudConfig by mutableStateOf(cloudConfigStore.load())
+        private set
+    var offlineConfig by mutableStateOf(offlineStore.load())
+        private set
+    var offlineDownloadedIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var offlineModelsBytes by mutableLongStateOf(0L)
+        private set
+    var offlineDownloadModelId by mutableStateOf<String?>(null)
+        private set
+    var offlineDownloadProgress by mutableStateOf(0f)
+        private set
+    var offlineDownloadStatus by mutableStateOf<String?>(null)
+        private set
+    var offlineDownloadError by mutableStateOf<String?>(null)
         private set
     var appSettings by mutableStateOf(appSettingsStore.load())
         private set
@@ -176,7 +197,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var selectedProjectIds by mutableStateOf<Set<String>>(emptySet())
         private set
-    var skipGapsLive by mutableStateOf(true)
+    var skipGapsLive by mutableStateOf(false)
         private set
     var searchQuery by mutableStateOf("")
         private set
@@ -225,9 +246,164 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         CloudSeparatorClient.useEnglish = appSettings.isEnglish
+        refreshOfflineModels()
         refreshProjectsAndStorage()
         checkForAppUpdate(silent = true)
         observeBackgroundQueue()
+    }
+
+    fun refreshOfflineModels() {
+        offlineDownloadedIds = offlineStore.downloadedIds()
+        offlineModelsBytes = offlineStore.totalDownloadedBytes()
+    }
+
+    fun updateOfflineConfig(cfg: OfflineConfig) {
+        offlineConfig = cfg
+        offlineStore.save(cfg)
+    }
+
+    fun downloadOfflineModel(spec: OfflineModelSpec) {
+        if (offlineDownloadJob?.isActive == true) return
+        offlineDownloadModelId = spec.id
+        offlineDownloadProgress = 0f
+        offlineDownloadStatus = if (isEn) "Starting download…" else "جاري بدء التنزيل…"
+        offlineDownloadError = null
+        offlineDownloadJob = viewModelScope.launch {
+            runCatching {
+                offlineStore.downloadModel(spec, isEn = isEn) { p, txt ->
+                    mainHandler.post {
+                        offlineDownloadProgress = p
+                        offlineDownloadStatus = txt
+                    }
+                }
+            }.onSuccess {
+                refreshOfflineModels()
+                snackbarMessage = if (isEn) "${spec.label} ready offline" else "تم تنزيل ${spec.label} للأوفلاين"
+            }.onFailure { err ->
+                if (err !is kotlinx.coroutines.CancellationException) {
+                    offlineDownloadError = err.localizedMessage ?: if (isEn) "Download failed" else "فشل التنزيل"
+                    snackbarMessage = offlineDownloadError
+                }
+            }
+            offlineDownloadModelId = null
+            offlineDownloadStatus = null
+            offlineDownloadJob = null
+        }
+    }
+
+    fun cancelOfflineModelDownload() {
+        offlineDownloadJob?.cancel()
+        offlineDownloadJob = null
+        offlineDownloadModelId = null
+        offlineDownloadStatus = null
+    }
+
+    fun deleteOfflineModel(spec: OfflineModelSpec) {
+        offlineStore.deleteModel(spec)
+        refreshOfflineModels()
+        snackbarMessage = if (isEn) "Deleted ${spec.label}" else "تم حذف ${spec.label}"
+    }
+
+    fun startOfflineSeparation() {
+        val media = importedMedia ?: return
+        val cfg = offlineConfig
+        val spec = cfg.model
+        if (!offlineStore.isDownloaded(spec)) {
+            snackbarMessage = if (isEn) "Download ${spec.label} first" else "حمّل ${spec.label} أولاً"
+            return
+        }
+        val startMs = if (trimStartMs > 500L) trimStartMs else 0L
+        val endMs = if (media.durationMs > 2000L && trimEndMs in (startMs + 500L) until (media.durationMs - 1000L)) trimEndMs else null
+        val unique = UUID.randomUUID().toString().replace("-", "").take(6)
+        val projectId = "${safeStem(media.displayName).take(14)}_${System.currentTimeMillis().toString(36)}_$unique"
+        val workDir = File(appContext.filesDir, "jobs/$projectId").apply { mkdirs() }
+        val origWav = File(workDir, "original.wav")
+        val vocWav = File(workDir, "vocals.wav")
+        val instWav = File(workDir, "instrumental.wav")
+
+        activeCloudTask?.cancel()
+        separationState = SeparationUiState(
+            isRunning = true,
+            progress = 0.02f,
+            phaseIndex = 0,
+            statusText = if (isEn) "Decoding audio…" else "تجهيز الصوت…"
+        )
+        activeCloudTask = viewModelScope.launch {
+            runCatching {
+                MediaDecoder.decodeToPcm16WavDirect(
+                    context = appContext,
+                    uri = Uri.parse(media.uriString),
+                    outputWavFile = origWav,
+                    trimStartMs = startMs,
+                    trimEndMs = endMs
+                ) { p ->
+                    mainHandler.post {
+                        separationState = separationState.copy(
+                            progress = 0.02f + p * 0.08f,
+                            phaseIndex = 0,
+                            statusText = if (isEn) "Decoding audio: ${(p * 100).toInt()}%" else "تجهيز الصوت: ${(p * 100).toInt()}%"
+                        )
+                    }
+                }
+                val out = OfflineMdxSeparator.separateWav(
+                    inputWav = origWav,
+                    modelFile = offlineStore.modelFile(spec),
+                    spec = spec,
+                    config = cfg,
+                    outVocalsWav = vocWav,
+                    outInstrumentalWav = instWav,
+                    isEn = isEn
+                ) { upd ->
+                    mainHandler.post {
+                        separationState = separationState.copy(
+                            progress = (0.10f + upd.progress * 0.88f).coerceIn(0f, 0.99f),
+                            phaseIndex = if (upd.progress < 0.92f) 1 else 3,
+                            statusText = upd.statusText,
+                            etaSeconds = upd.etaSeconds
+                        )
+                    }
+                }
+                val project = StudioProject(
+                    id = projectId,
+                    title = media.displayName.substringBeforeLast('.').ifBlank { media.displayName },
+                    sourceUri = media.uriString,
+                    hasVideoTrack = media.hasVideoTrack && endMs == null && startMs == 0L,
+                    wasTrimmedVideo = media.hasVideoTrack && (endMs != null || startMs > 0L),
+                    modelId = spec.id,
+                    presetId = "offline",
+                    vocalsWavPath = vocWav.absolutePath,
+                    instrumentalWavPath = instWav.absolutePath,
+                    originalWavPath = origWav.absolutePath,
+                    segments = emptyList(),
+                    keepModeId = "both"
+                )
+                withContext(Dispatchers.IO) {
+                    projectStore.save(project)
+                    runCatching {
+                        WaveformExtractor.extractPeaks(vocWav, 240, project.vocPeaksCache())
+                        WaveformExtractor.extractPeaks(instWav, 240, project.instPeaksCache())
+                    }
+                }
+                project to out
+            }.onSuccess { (project, out) ->
+                val sec = (out.elapsedMs / 1000L).coerceAtLeast(1L)
+                lastTimingSummary = if (isEn) "Offline (${out.engineUsed}) • ${sec}s" else "أوفلاين (${out.engineUsed}) • ${sec}ث"
+                separationState = SeparationUiState(isRunning = false, progress = 1f, statusText = lastTimingSummary ?: "")
+                snackbarMessage = if (isEn) "Separated offline in ${sec}s" else "تم الفصل أوفلاين في ${sec}ث"
+                refreshProjectsAndStorage()
+                openProjectInStudio(project)
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    runCatching { workDir.deleteRecursively() }
+                } else {
+                    runCatching { workDir.deleteRecursively() }
+                    val msg = if (isEn) "Offline failed: ${err.localizedMessage}" else "فشل الفصل الأوفلاين: ${err.localizedMessage}"
+                    separationState = SeparationUiState(isRunning = false, statusText = msg)
+                    snackbarMessage = msg
+                }
+            }
+            activeCloudTask = null
+        }
     }
 
     private fun observeBackgroundQueue() {
@@ -615,7 +791,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     fun startCloudSeparation() {
         val media = importedMedia ?: return
         val cfg = cloudConfig
-        val isTrimmed = media.durationMs > 2000L && (trimStartMs > 0L || trimEndMs < media.durationMs - 200L)
+        val isTrimmed = media.durationMs > 2000L && (trimStartMs > 500L || (trimEndMs > 500L && trimEndMs < media.durationMs - 1000L))
         val started = System.currentTimeMillis()
         val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US).format(java.util.Date(started))
         val snap = BatchQueueSnapshot(
@@ -1015,7 +1191,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startJumpcutOnly() {
         val media = importedMedia ?: return
-        val isTrimmed = media.durationMs > 2000L && (trimStartMs > 0L || trimEndMs < media.durationMs - 200L)
+        val isTrimmed = media.durationMs > 2000L && (trimStartMs > 500L || (trimEndMs > 500L && trimEndMs < media.durationMs - 1000L))
         val unique = UUID.randomUUID().toString().replace("-", "").take(6)
         val projectId = "jc_${System.currentTimeMillis().toString(36)}_$unique"
         separationState = SeparationUiState(isRunning = true, progress = 0.2f, statusText = if (isEn) "Preparing file…" else "جاري تجهيز الملف…")
@@ -1699,6 +1875,10 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Only applies gap cuts on export when the user explicitly turned on Skip/Apply Gaps (`skipGapsLive`). */
+    private fun effectiveExportSegments(): List<KeepSegment> =
+        if (skipGapsLive && segments.isNotEmpty()) segments else listOf(KeepSegment(0L, durationMs))
+
     fun exportExtraStem(stemKey: String, asMp3: Boolean) {
         val proj = activeProject ?: return
         if (asMp3) {
@@ -1712,7 +1892,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 val stem = safeStem(proj.title)
                 val tmpDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
-                val segs = segments.ifEmpty { listOf(KeepSegment(0L, durationMs)) }
+                val segs = effectiveExportSegments()
                 val tmpWav = File(tmpDir, "${stem}_$stemKey.wav")
                 withContext(Dispatchers.IO) {
                     GapRemoverEngine.renderWavWithSegments(File(wavPath), tmpWav, segs, gapConfig.crossfadeMs, gapConfig.speedUpFactor)
@@ -1827,7 +2007,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 val stem = safeStem(proj.title)
                 val tmpDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
-                val segs = segments.ifEmpty { listOf(KeepSegment(0L, durationMs)) }
+                val segs = effectiveExportSegments()
                 val needsSonic = mixerState.tempo != 1.0f || mixerState.pitch != 1.0f
 
                 when (format) {
@@ -1934,7 +2114,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 val stem = safeStem(proj.title)
                 val tmpDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
-                val segs = segments.ifEmpty { listOf(KeepSegment(0L, durationMs)) }
+                val segs = effectiveExportSegments()
                 val needsSyncCut = GapRemoverEngine.requiresVideoReencode(segs, mixerState.tempo, mixerState.pitch)
 
                 val fullMuteOnlySegs = GapRemoverEngine.toFullDurationMuteOnly(segs)

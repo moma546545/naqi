@@ -78,6 +78,8 @@ import com.naqistudio.app.ml.cloud.CloudKeepMode
 import com.naqistudio.app.ml.cloud.CloudOutputFormat
 import com.naqistudio.app.ml.cloud.CloudPreset
 import com.naqistudio.app.ml.cloud.CloudQuality
+import com.naqistudio.app.ml.offline.OfflineAccelMode
+import com.naqistudio.app.ml.offline.OfflineModelCatalog
 import com.naqistudio.app.ui.NaqiViewModel
 import com.naqistudio.app.ui.theme.GapCrimson
 import com.naqistudio.app.ui.theme.GlassSheet
@@ -394,7 +396,94 @@ fun SettingsScreen(
                     }
                 }
 
-                // 4. Studio & Playback Defaults
+                // 4. Offline Engine & On-Device Models
+                SettingsCard(
+                    title = if (s.isEn) "Offline Engine & Models" else "الفصل الأوفلاين والموديلات",
+                    icon = Icons.Outlined.Storage,
+                    accent = accent
+                ) {
+                    val oCfg = vm.offlineConfig
+                    Text(
+                        if (s.isEn) "Runs 100% locally via ONNX Runtime ARM64 (XNNPACK). Models are downloaded once."
+                        else "يعمل على الجهاز 100% بدون نت (ONNX Runtime ARM64 + XNNPACK). الموديل يتحمل مرة واحدة فقط.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkMuted
+                    )
+                    OfflineModelCatalog.models.forEach { om ->
+                        val ready = om.id in vm.offlineDownloadedIds
+                        val isDl = vm.offlineDownloadModelId == om.id
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(GlassSoft)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(om.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                    Text(om.displayDesc(s.isEn), style = MaterialTheme.typography.bodySmall, color = InkMuted)
+                                }
+                                when {
+                                    isDl -> TextButton(onClick = vm::cancelOfflineModelDownload) {
+                                        Text(if (s.isEn) "Cancel" else "إلغاء", color = GapCrimson)
+                                    }
+                                    ready -> TextButton(onClick = { vm.deleteOfflineModel(om) }) {
+                                        Text(if (s.isEn) "Delete" else "حذف", color = StemDrums)
+                                    }
+                                    else -> TextButton(onClick = { vm.downloadOfflineModel(om) }) {
+                                        Text(if (s.isEn) "Download" else "تحميل", color = accent, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                            if (isDl) {
+                                LinearProgressIndicator(
+                                    progress = { vm.offlineDownloadProgress.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(999.dp)),
+                                    color = StemVocals,
+                                    trackColor = Color.White.copy(alpha = 0.1f)
+                                )
+                                vm.offlineDownloadStatus?.let { st -> Text(st, style = MonoReadoutStyle) }
+                            }
+                        }
+                    }
+
+                    Text(if (s.isEn) "Hardware acceleration" else "تسريع المعالج", style = MaterialTheme.typography.bodySmall)
+                    Row(modifier = Modifier.fillMaxWidth().height(38.dp).clip(RoundedCornerShape(12.dp)).background(GlassSoft).padding(3.dp)) {
+                        OfflineAccelMode.entries.forEach { am ->
+                            val sel = oCfg.accelModeId == am.id
+                            Box(
+                                modifier = Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(10.dp)).background(if (sel) accent else Color.Transparent).clickable { vm.updateOfflineConfig(oCfg.copy(accelModeId = am.id)) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(am.displayLabel(s.isEn), style = MaterialTheme.typography.labelMedium, color = if (sel) StageBlack else InkMuted, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal, maxLines = 1)
+                            }
+                        }
+                    }
+
+                    Text(if (s.isEn) "CPU threads (${oCfg.resolvedThreads()} active)" else "أنوية المعالج (${oCfg.resolvedThreads()} نشطة)", style = MaterialTheme.typography.bodySmall)
+                    Row(modifier = Modifier.fillMaxWidth().height(38.dp).clip(RoundedCornerShape(12.dp)).background(GlassSoft).padding(3.dp)) {
+                        listOf(0 to (if (s.isEn) "Auto" else "تلقائي"), 2 to "2", 4 to "4", 6 to "6").forEach { (tc, lbl) ->
+                            val sel = oCfg.cpuThreads == tc
+                            Box(
+                                modifier = Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(10.dp)).background(if (sel) InkPrimary else Color.Transparent).clickable { vm.updateOfflineConfig(oCfg.copy(cpuThreads = tc)) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(lbl, style = MaterialTheme.typography.labelMedium, color = if (sel) StageBlack else InkMuted, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
+                            }
+                        }
+                    }
+
+                    if (vm.offlineModelsBytes > 0L) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(if (s.isEn) "Downloaded models" else "مساحة الموديلات", style = MaterialTheme.typography.bodySmall)
+                            Text(AudioGainUtils.formatSizeMb(vm.offlineModelsBytes), style = MonoReadoutBrightStyle)
+                        }
+                    }
+                }
+
+                // 5. Studio & Playback Defaults
                 SettingsCard(title = s.secStudio, icon = Icons.Outlined.VolumeUp, accent = accent) {
                     SettingsToggleRow(s.skipGapsDefault, null, vm.skipGapsLive, accent) {
                         if (it != vm.skipGapsLive) vm.toggleSkipGapsLive()

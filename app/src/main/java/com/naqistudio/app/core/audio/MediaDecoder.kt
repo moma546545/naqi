@@ -7,6 +7,7 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
 import java.io.File
@@ -14,6 +15,7 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.coroutines.coroutineContext
 
 data class DecodedAudioInfo(
     val pcmFile: File,
@@ -236,8 +238,16 @@ object MediaDecoder {
                 val bufferInfo = MediaCodec.BufferInfo()
                 var sawInputEos = false
                 var sawOutputEos = false
+                var eosSentAtMs = 0L
+                var lastOutputMs = System.currentTimeMillis()
 
                 while (!sawOutputEos) {
+                    coroutineContext.ensureActive()
+                    val loopNow = System.currentTimeMillis()
+                    if (sawInputEos && eosSentAtMs > 0L && loopNow - eosSentAtMs > 4_000L && loopNow - lastOutputMs > 2_500L) {
+                        // Guard against decoders that swallow EOS after draining all audio.
+                        break
+                    }
                     if (!sawInputEos) {
                         val inIdx = codec.dequeueInputBuffer(TIMEOUT_US)
                         if (inIdx >= 0) {
@@ -247,6 +257,7 @@ object MediaDecoder {
                             if (sampleSize < 0 || (endUs != null && ptsUs > endUs + 50_000L)) {
                                 codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 sawInputEos = true
+                                eosSentAtMs = System.currentTimeMillis()
                             } else {
                                 codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
                                 extractor.advance()
@@ -261,6 +272,7 @@ object MediaDecoder {
 
                     var outIdx = codec.dequeueOutputBuffer(bufferInfo, if (sawInputEos) TIMEOUT_US else 2_000L)
                     while (outIdx != MediaCodec.INFO_TRY_AGAIN_LATER) {
+                        lastOutputMs = System.currentTimeMillis()
                         when {
                             outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                                 val outFmt = codec.outputFormat

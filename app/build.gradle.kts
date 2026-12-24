@@ -20,6 +20,10 @@ android {
         buildConfigField("int", "CI_BUILD_NUMBER", "$ciBuildNumber")
         buildConfigField("String", "GITHUB_REPO", "\"moma546545/naqi\"")
 
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -105,6 +109,7 @@ dependencies {
     implementation(libs.androidx.media3.transformer)
     implementation(libs.androidx.work.runtime)
     implementation(libs.play.services.code.scanner)
+    implementation(libs.onnxruntime.android)
     implementation("androidx.fragment:fragment-ktx:1.8.6")
 
     testImplementation(libs.junit)

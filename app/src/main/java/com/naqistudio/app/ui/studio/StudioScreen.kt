@@ -348,6 +348,9 @@ fun StudioScreen(
                         "inst_hq_5" -> "Inst HQ 5"
                         "htdemucs_ft" -> "HTDemucs 4"
                         "htdemucs_6s" -> "HTDemucs 6"
+                        "kim_vocal_2" -> "Kim Vocal 2"
+                        "voc_ft" -> "Voc_FT"
+                        "inst_hq_4" -> "Inst HQ 4"
                         "jumpcut" -> if (s.isEn) "Auto Cut" else "قص تلقائي"
                         else -> project.modelId
                     }

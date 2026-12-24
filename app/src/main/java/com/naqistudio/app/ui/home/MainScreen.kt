@@ -116,6 +116,8 @@ import com.naqistudio.app.ml.cloud.CloudKeepMode
 import com.naqistudio.app.ml.cloud.CloudOutputFormat
 import com.naqistudio.app.ml.cloud.CloudPreset
 import com.naqistudio.app.ml.cloud.CloudQuality
+import com.naqistudio.app.ml.offline.OfflineModelCatalog
+import com.naqistudio.app.ml.offline.OfflineQualityMode
 import com.naqistudio.app.ui.NaqiViewModel
 import com.naqistudio.app.ui.settings.SettingsScreen
 import com.naqistudio.app.ui.studio.StudioScreen
@@ -187,6 +189,10 @@ fun MainScreen(
         if ((vm.importedMedia != null || vm.batchItems.isNotEmpty()) && !vm.separationState.isRunning && vm.selectedTab != 2) {
             showImportSheet = true
         }
+    }
+
+    LaunchedEffect(vm.separationState.isRunning) {
+        if (vm.separationState.isRunning) showImportSheet = false
     }
 
     LaunchedEffect(vm.snackbarMessage) {
@@ -1096,9 +1102,11 @@ private fun ImportBottomSheet(
             Text(if (s.isEn) "Batch selected (${vm.batchItems.size} files)" else "دفعة مختارة (${vm.batchItems.size} ملفات)", style = MaterialTheme.typography.titleMedium, color = StemMusic)
             TextButton(onClick = vm::clearBatch) { Text(if (s.isEn) "Clear list" else "مسح القائمة", color = GapCrimson) }
         } else if (media != null) {
+            var showTrimControls by rememberSaveable(media.uriString) { mutableStateOf(false) }
+            val isTrimmedNow = media.durationMs > 2000L && (vm.trimStartMs > 500L || (vm.trimEndMs > 500L && vm.trimEndMs < media.durationMs - 1000L))
             Column(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(GlassSoft).padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(if (media.hasVideoTrack) Icons.Outlined.VideoFile else Icons.Outlined.AudioFile, null, tint = StemMusic, modifier = Modifier.size(18.dp))
@@ -1106,25 +1114,199 @@ private fun ImportBottomSheet(
                     Text(formatDuration(media.durationMs), style = MonoReadoutStyle)
                 }
                 if (media.durationMs > 2000L) {
-                    val maxMs = media.durationMs.toFloat()
-                    val tStart = vm.trimStartMs.toFloat().coerceIn(0f, maxMs)
-                    val tEnd = vm.trimEndMs.toFloat().coerceIn(tStart, maxMs)
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        RangeSlider(
-                            value = tStart..tEnd,
-                            onValueChange = { vm.updateTrim(it.start.toLong(), it.endInclusive.toLong()) },
-                            valueRange = 0f..maxMs,
-                            colors = SliderDefaults.colors(thumbColor = InkPrimary, activeTrackColor = StemMusic)
-                        )
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(formatDuration(tStart.toLong()), style = MonoReadoutStyle)
-                            Text(formatDuration(tEnd.toLong()), style = MonoReadoutStyle)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        TextButton(onClick = { showTrimControls = !showTrimControls }) {
+                            Text(
+                                if (isTrimmedNow) {
+                                    if (s.isEn) "Trimmed: ${formatDuration(vm.trimStartMs)} → ${formatDuration(vm.trimEndMs)}"
+                                    else "مقصوص: ${formatDuration(vm.trimStartMs)} → ${formatDuration(vm.trimEndMs)}"
+                                } else {
+                                    if (s.isEn) "Trim clip (optional)" else "قص جزء من الملف (اختياري)"
+                                },
+                                color = if (isTrimmedNow) StemDrums else InkMuted,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        if (isTrimmedNow) {
+                            TextButton(onClick = { vm.updateTrim(0L, media.durationMs); showTrimControls = false }) {
+                                Text(if (s.isEn) "Reset full" else "رجّع كامل", color = StemVocals, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    if (showTrimControls) {
+                        val maxMs = media.durationMs.toFloat()
+                        val tStart = vm.trimStartMs.toFloat().coerceIn(0f, maxMs)
+                        val tEnd = vm.trimEndMs.toFloat().coerceIn(tStart, maxMs)
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            RangeSlider(
+                                value = tStart..tEnd,
+                                onValueChange = { vm.updateTrim(it.start.toLong(), it.endInclusive.toLong()) },
+                                valueRange = 0f..maxMs,
+                                colors = SliderDefaults.colors(thumbColor = InkPrimary, activeTrackColor = StemMusic)
+                            )
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(formatDuration(tStart.toLong()), style = MonoReadoutStyle)
+                                Text(formatDuration(tEnd.toLong()), style = MonoReadoutStyle)
+                            }
                         }
                     }
                 }
             }
         }
 
+        // Engine selector: Cloud GPU (fastest & highest quality) vs Offline (on-device, no internet)
+        val offlineCfg = vm.offlineConfig
+        val useOffline = offlineCfg.useOfflineEngine
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(GlassSoft)
+                .padding(3.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(if (!useOffline) StemMusic else Color.Transparent)
+                    .clickable { vm.updateOfflineConfig(offlineCfg.copy(useOfflineEngine = false)) },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    if (s.isEn) "Cloud GPU" else "سحابي GPU",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (!useOffline) StageBlack else InkMuted,
+                    fontWeight = if (!useOffline) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(if (useOffline) StemVocals else Color.Transparent)
+                    .clickable { vm.updateOfflineConfig(offlineCfg.copy(useOfflineEngine = true)) },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    if (s.isEn) "Offline (Device)" else "أوفلاين (الجهاز)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (useOffline) StageBlack else InkMuted,
+                    fontWeight = if (useOffline) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1
+                )
+            }
+        }
+
+        if (useOffline) {
+            Text(
+                if (s.isEn) "On-device model (no internet after download • ~1.5–4 min/song)"
+                else "موديل محلي (بدون نت بعد التحميل • حوالي 1.5–4 دقايق للأغنية)",
+                style = MaterialTheme.typography.bodySmall,
+                color = InkMuted
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OfflineModelCatalog.models.forEach { om ->
+                    val sel = offlineCfg.selectedModelId == om.id
+                    val ready = om.id in vm.offlineDownloadedIds
+                    val isDl = vm.offlineDownloadModelId == om.id
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (sel) StemVocals.copy(alpha = 0.14f) else GlassSoft)
+                            .border(1.dp, if (sel) StemVocals.copy(alpha = 0.6f) else Color.Transparent, RoundedCornerShape(16.dp))
+                            .clickable { vm.updateOfflineConfig(offlineCfg.copy(selectedModelId = om.id)) }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.weight(1f)) {
+                                Text(om.label, style = MaterialTheme.typography.titleMedium, color = if (sel) InkPrimary else InkMuted)
+                                Text(om.displayDesc(s.isEn), style = MaterialTheme.typography.bodySmall)
+                            }
+                            when {
+                                isDl -> TextButton(onClick = vm::cancelOfflineModelDownload) {
+                                    Text("${(vm.offlineDownloadProgress * 100).toInt()}%", color = StemVocals, fontWeight = FontWeight.Bold)
+                                }
+                                ready -> Surface(color = StemVocals.copy(alpha = 0.2f), shape = RoundedCornerShape(999.dp)) {
+                                    Text(
+                                        if (s.isEn) "Ready" else "جاهز",
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StemVocals,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                else -> TextButton(onClick = { vm.downloadOfflineModel(om) }) {
+                                    Text(if (s.isEn) "Download" else "تحميل", color = StemMusic, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                        if (isDl) {
+                            LinearProgressIndicator(
+                                progress = { vm.offlineDownloadProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(999.dp)),
+                                color = StemVocals,
+                                trackColor = Color.White.copy(alpha = 0.1f)
+                            )
+                            vm.offlineDownloadStatus?.let { st ->
+                                Text(st, style = MonoReadoutStyle)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(14.dp)).background(GlassSoft).padding(3.dp)
+            ) {
+                OfflineQualityMode.entries.forEach { oq ->
+                    val sel = offlineCfg.qualityModeId == oq.id
+                    Box(
+                        modifier = Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(11.dp)).background(if (sel) InkPrimary else Color.Transparent).clickable { vm.updateOfflineConfig(offlineCfg.copy(qualityModeId = oq.id)) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(oq.displayLabel(s.isEn), style = MaterialTheme.typography.labelMedium, color = if (sel) StageBlack else InkMuted, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal, maxLines = 1)
+                    }
+                }
+            }
+
+            val selectedReady = offlineCfg.selectedModelId in vm.offlineDownloadedIds
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = {
+                        if (selectedReady) vm.startOfflineSeparation()
+                        else vm.downloadOfflineModel(offlineCfg.model)
+                    },
+                    enabled = (if (selectedReady) media != null else vm.offlineDownloadModelId == null),
+                    modifier = Modifier.weight(1f).height(52.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = StemVocals, contentColor = StageBlack)
+                ) {
+                    Text(
+                        when {
+                            !selectedReady && vm.offlineDownloadModelId != null -> "${(vm.offlineDownloadProgress * 100).toInt()}%"
+                            !selectedReady -> if (s.isEn) "Download ${offlineCfg.model.label} (${offlineCfg.model.sizeMb} MB)" else "تحميل ${offlineCfg.model.label} (${offlineCfg.model.sizeMb} MB)"
+                            else -> if (s.isEn) "Separate offline" else "ابدأ الفصل أوفلاين"
+                        },
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                if (media != null) {
+                    OutlinedButton(onClick = onStartJumpcut, modifier = Modifier.height(52.dp), shape = RoundedCornerShape(18.dp), border = BorderStroke(1.dp, GlassStroke)) {
+                        Icon(Icons.Outlined.ContentCut, if (s.isEn) "Cut silence locally" else "شيل السكاتات محلياً", tint = StemVocals, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+        } else {
         Text(if (s.isEn) "Mode" else "الوضع", style = MaterialTheme.typography.bodySmall)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             CloudPreset.entries.forEach { preset ->
@@ -1272,6 +1454,7 @@ private fun ImportBottomSheet(
                     }
                 }
             }
+        }
         }
     }
 }

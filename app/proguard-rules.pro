@@ -22,3 +22,8 @@
 -dontwarn com.google.android.gms.**
 -dontwarn androidx.media3.**
 
+# Keep ONNX Runtime JNI bindings intact for Release R8 builds
+-keep class ai.onnxruntime.** { *; }
+-keep interface ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**
+
