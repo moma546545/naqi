@@ -1476,26 +1476,31 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             ?: File(proj.vocalsWavPath).takeIf { it.exists() }
             ?: return
         isTranscribing = true
-        exportMessage = if (isEn) "Preparing lyrics…" else "جاري تجهيز الكلمات…"
+        exportMessage = if (isEn) "Compressing vocals for fast upload…" else "تجهيز الصوت للرفع السريع…"
         viewModelScope.launch {
+            val tStart = System.currentTimeMillis()
             runCatching {
                 val extLower = vocSrc.extension.lowercase()
-                val uploadFile = if ((extLower == "wav" || extLower == "flac") && vocSrc.length() > 10 * 1048576L) {
+                val needsCompress = vocSrc.length() > 3 * 1048576L || extLower == "wav" || extLower == "flac"
+                val uploadFile = if (needsCompress) {
                     val tmpWav = if (extLower == "wav") vocSrc else File(appContext.cacheDir, "_tr_voc.wav").also {
                         MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.fromFile(vocSrc), it)
                     }
                     val tmpM4a = File(appContext.cacheDir, "_tr_voc.m4a")
                     val hdr = runCatching { AudioGainUtils.readWavHeader(tmpWav) }.getOrNull()
                     if (hdr != null && hdr.audioFormat == 1 && hdr.bitsPerSample == 16) {
-                        AacM4aExporter.exportFromWav(tmpWav, tmpM4a, bitrateBps = 96_000)
+                        AacM4aExporter.exportFromWav(tmpWav, tmpM4a, bitrateBps = 64_000)
                         if (tmpWav !== vocSrc) tmpWav.delete()
-                        tmpM4a
+                        if (tmpM4a.exists() && tmpM4a.length() in 1L until vocSrc.length()) tmpM4a else { tmpM4a.delete(); vocSrc }
                     } else {
                         if (tmpWav !== vocSrc) tmpWav.delete()
                         vocSrc
                     }
                 } else {
                     vocSrc
+                }
+                mainHandler.post {
+                    exportMessage = if (isEn) "Transcribing lyrics…" else "استخراج الكلمات…"
                 }
                 val tr = CloudSeparatorClient.transcribeVocals(cfg.serverUrl, cfg.apiToken, uploadFile, language)
                 if (uploadFile !== vocSrc) uploadFile.delete()
@@ -1505,6 +1510,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     exportMessage = if (isEn) "No clear speech detected" else "لم يتم اكتشاف كلام واضح"
                     snackbarMessage = exportMessage
                 } else {
+                    val elapsedSec = ((System.currentTimeMillis() - tStart) / 1000L).coerceAtLeast(1L)
                     val updated = proj.copy(
                         transcriptSrt = tr.srt,
                         transcriptWordsJson = tr.linesJson,
@@ -1512,8 +1518,8 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     )
                     activeProject = updated
                     withContext(Dispatchers.IO) { projectStore.save(updated) }
-                    exportMessage = if (isEn) "Lyrics extracted (${tr.language})" else "تم استخراج الكلمات (${tr.language})"
-                    snackbarMessage = if (isEn) "Lyrics extracted" else "تم استخراج الكلمات"
+                    exportMessage = if (isEn) "Lyrics ready (${tr.language} • ${elapsedSec}s)" else "تم استخراج الكلمات (${tr.language} • ${elapsedSec}ث)"
+                    snackbarMessage = if (isEn) "Lyrics ready" else "تم استخراج الكلمات"
                 }
             }.onFailure { err ->
                 exportMessage = if (isEn) "Lyrics failed: ${err.localizedMessage}" else "فشل استخراج الكلمات: ${err.localizedMessage}"
