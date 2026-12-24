@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Download
@@ -107,6 +108,11 @@ import com.naqistudio.app.ui.theme.GlowTeal
 import com.naqistudio.app.ui.theme.InkMuted
 import com.naqistudio.app.ui.theme.InkPrimary
 import com.naqistudio.app.ui.theme.InkSubtle
+import com.naqistudio.app.ui.theme.LocalAppStrings
+import com.naqistudio.app.ui.theme.LocalNaqiAccent
+import com.naqistudio.app.ui.theme.LocalNaqiAmoled
+import com.naqistudio.app.ui.theme.LocalNaqiGlow
+import com.naqistudio.app.ui.theme.LocalNaqiStageBg
 import com.naqistudio.app.ui.theme.MonoReadoutBrightStyle
 import com.naqistudio.app.ui.theme.MonoReadoutStyle
 import com.naqistudio.app.ui.theme.PatchWaveformGlyph
@@ -178,13 +184,20 @@ fun StudioScreen(
     onExportVideo: () -> Unit,
     onShareLastExport: () -> Unit
 ) {
+    val s = LocalAppStrings.current
+    val accent = LocalNaqiAccent.current
+    val glow = LocalNaqiGlow.current
+    val stageBg = LocalNaqiStageBg.current
+    val amoled = LocalNaqiAmoled.current
+
     if (project == null) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
-                    Brush.radialGradient(
-                        colors = listOf(GlowTeal.copy(alpha = 0.25f), StageBlack),
+                    if (amoled) Brush.linearGradient(listOf(stageBg, stageBg))
+                    else Brush.radialGradient(
+                        colors = listOf(glow.copy(alpha = 0.25f), stageBg),
                         center = Offset(540f, 360f),
                         radius = 900f
                     )
@@ -194,13 +207,13 @@ fun StudioScreen(
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(32.dp)) {
                 PatchWaveformGlyph(modifier = Modifier.size(64.dp))
                 Spacer(Modifier.height(16.dp))
-                Text("اختر مشروعاً لتشغيل الميكسر", style = MaterialTheme.typography.titleMedium)
+                Text(if (s.isEn) "Pick a track to open the mixer" else "اختر مشروعاً لتشغيل الميكسر", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(14.dp))
                 Button(
                     onClick = onGoToNew,
                     colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = StageBlack),
                     shape = RoundedCornerShape(16.dp)
-                ) { Text("إضافة ملف جديد", fontWeight = FontWeight.Bold) }
+                ) { Text(s.newTrack, fontWeight = FontWeight.Bold) }
             }
         }
         return
@@ -211,29 +224,31 @@ fun StudioScreen(
     val needsVideoSync = GapRemoverEngine.requiresVideoReencode(segments, mixerState.tempo, mixerState.pitch)
     val hasGaps = stats.gapCount > 0
 
-    var openSheet by rememberSaveable { mutableStateOf<String?>(null) } // "gaps" | "speed" | "export"
+    var openSheet by rememberSaveable { mutableStateOf<String?>(null) } // "gaps" | "zoom" | "master" | "speed" | "export"
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(StageBlack)
+            .background(stageBg)
     ) {
-        // Ambient Apple Music-style atmospheric wash
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(GlowTeal.copy(alpha = 0.36f), Color.Transparent),
-                    center = Offset(size.width * 0.5f, size.height * 0.04f),
-                    radius = size.width * 1.15f
+        // Ambient Apple Music-style atmospheric wash (disabled on pure AMOLED black)
+        if (!amoled) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(glow.copy(alpha = 0.36f), Color.Transparent),
+                        center = Offset(size.width * 0.5f, size.height * 0.04f),
+                        radius = size.width * 1.15f
+                    )
                 )
-            )
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(GlowMint.copy(alpha = 0.18f), Color.Transparent),
-                    center = Offset(size.width * 0.15f, size.height * 0.25f),
-                    radius = size.width * 0.85f
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(GlowMint.copy(alpha = 0.18f), Color.Transparent),
+                        center = Offset(size.width * 0.15f, size.height * 0.25f),
+                        radius = size.width * 0.85f
+                    )
                 )
-            )
+            }
         }
 
         Column(
@@ -259,7 +274,7 @@ fun StudioScreen(
                         .clickable(onClick = onBack),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Outlined.ChevronRight, "رجوع", tint = InkPrimary, modifier = Modifier.size(22.dp))
+                    Icon(if (s.isEn) Icons.Outlined.ChevronLeft else Icons.Outlined.ChevronRight, null, tint = InkPrimary, modifier = Modifier.size(22.dp))
                 }
                 Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(project.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
@@ -337,11 +352,12 @@ fun StudioScreen(
                                     .clip(CircleShape)
                                     .background(if (skipGapsLive) StemVocals else InkSubtle)
                             )
-                            Text(
-                                if (skipGapsLive) "تخطّي ${stats.gapCount} فراغ (-${stats.totalRemovedMs / 1000} ث)" else "تشغيل بدون قص",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (skipGapsLive) StemVocals else InkMuted
-                            )
+                    Text(
+                        if (s.isEn) "${if (skipGapsLive) "Skip" else "Off"} ${stats.gapCount} gaps (-${stats.totalRemovedMs / 1000}s)"
+                        else if (skipGapsLive) "تخطّي ${stats.gapCount} فراغ (-${stats.totalRemovedMs / 1000} ث)" else s.skipOff,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (skipGapsLive) StemVocals else InkMuted
+                    )
                         }
                     } else {
                         Text(
@@ -363,7 +379,7 @@ fun StudioScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 StemWaveformLane(
-                    title = if (project.isJumpcutOnly) "الصوت الأصلي" else "الصوت",
+                    title = if (project.isJumpcutOnly) s.originalLabel else s.vocalsLabel,
                     icon = Icons.Outlined.GraphicEq,
                     color = StemVocals,
                     peaks = vocalsPeaks,
@@ -387,7 +403,7 @@ fun StudioScreen(
 
                 if (!project.isJumpcutOnly && project.extraStems.isEmpty()) {
                     StemWaveformLane(
-                        title = "الموسيقى",
+                        title = s.musicLabel,
                         icon = Icons.Outlined.MusicNote,
                         color = StemMusic,
                         peaks = instrumentalPeaks,
@@ -463,7 +479,7 @@ fun StudioScreen(
                 }
 
                 Text(
-                    "اسحب أفقياً فوق أي مسار للتحكم في صوته",
+                    s.dragHint,
                     style = MaterialTheme.typography.bodySmall,
                     color = InkSubtle,
                     modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 2.dp)
@@ -547,16 +563,16 @@ fun StudioScreen(
                         .border(1.dp, GlassStroke, RoundedCornerShape(24.dp))
                         .padding(vertical = 8.dp, horizontal = 6.dp)
                 ) {
-                    DockToolItem(Modifier.weight(1f), Icons.Outlined.ContentCut, "الفراغات", GapCrimson) { openSheet = "gaps" }
-                    DockToolItem(Modifier.weight(1f), Icons.Outlined.ZoomIn, "زوم", StemVocals) { openSheet = "zoom" }
+                    DockToolItem(Modifier.weight(1f), Icons.Outlined.ContentCut, s.toolGaps, GapCrimson) { openSheet = "gaps" }
+                    DockToolItem(Modifier.weight(1f), Icons.Outlined.ZoomIn, s.toolZoom, StemVocals) { openSheet = "zoom" }
                     DockToolItem(
                         Modifier.weight(1f),
                         Icons.Outlined.Equalizer,
-                        if (masteringEnabled || !eqSettings.isFlat || autoDuckEnabled) "ماستر ✓" else "ماستر",
+                        if (masteringEnabled || !eqSettings.isFlat || autoDuckEnabled) "${s.toolMaster} ✓" else s.toolMaster,
                         if (masteringEnabled || !eqSettings.isFlat || autoDuckEnabled) StemVocals else InkMuted
                     ) { openSheet = "master" }
-                    DockToolItem(Modifier.weight(1f), Icons.Outlined.Speed, "السرعة", StemDrums) { openSheet = "speed" }
-                    DockToolItem(Modifier.weight(1f), Icons.Outlined.Download, "تصدير", StemMusic) { openSheet = "export" }
+                    DockToolItem(Modifier.weight(1f), Icons.Outlined.Speed, s.toolSpeed, StemDrums) { openSheet = "speed" }
+                    DockToolItem(Modifier.weight(1f), Icons.Outlined.Download, s.toolExport, accent) { openSheet = "export" }
                 }
             }
         }

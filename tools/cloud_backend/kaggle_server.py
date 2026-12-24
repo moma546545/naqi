@@ -138,7 +138,7 @@ PRESET_CONFIGS = {
 QUALITY_PARAMS = {
     "fast": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 4, "overlap": 1, "pitch_shift": 0},
     "balanced": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 4, "overlap": 2, "pitch_shift": 0},
-    "quality": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 2, "overlap": 4, "pitch_shift": 0},
+    "quality": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 4, "overlap": 3, "pitch_shift": 0},
     "low_vram_b2": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 2, "overlap": 2, "pitch_shift": 0},
     "low_vram": {"segment_size": 128, "override_model_segment_size": True, "batch_size": 1, "overlap": 1, "pitch_shift": 0},
 }
@@ -150,6 +150,7 @@ _sep_lock = threading.Lock()
 _state = {"separator": None, "loaded_model": None, "quality_key": None}
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict] = {}
+_cancelled_jobs: set[str] = set()
 
 
 def set_job(job_id: str, **updates) -> None:
@@ -249,6 +250,54 @@ def _sep_format_for_target(target_fmt: str) -> str:
     return "WAV"
 
 
+_SAFE_WAV_SUBTYPES = frozenset({"PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE"})
+_LOSSY_EXTS = frozenset({".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wma"})
+
+
+def ensure_pcm_wav_input(in_path: Path, job_dir: Path) -> Path:
+    """Normalizes non-PCM inputs (MP3/M4A/OGG/FLAC) to WAV before separation.
+
+    audio-separator >=0.49 with use_soundfile=True + output_format="WAV" reuses the
+    input file's soundfile subtype (e.g. MPEG_LAYER_III) when writing output WAVs,
+    which crashes libsndfile with 'Supported file format but unsupported encoding'.
+
+    Uses pcm_s16le for lossy inputs (cuts temp + FLAC/WAV downloads nearly in half
+    without losing real dynamic range) and pcm_s24le for lossless inputs.
+    """
+    try:
+        info = sf.info(str(in_path))
+        if info.format == "WAV" and info.subtype in _SAFE_WAV_SUBTYPES:
+            return in_path
+    except Exception:
+        pass
+    codec = "pcm_s16le" if in_path.suffix.lower() in _LOSSY_EXTS else "pcm_s24le"
+    wav_path = job_dir / "input_pcm.wav"
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-threads", "0", "-i", str(in_path),
+        "-c:a", codec, str(wav_path),
+    ]
+    subprocess.run(cmd, check=True)
+    return wav_path
+
+
+def normalize_two_stem_map(stems_map: dict[str, Path], candidate_paths: list[Path]) -> dict[str, Path]:
+    """Maps 'other' -> 'instrumental' for 2-stem models (e.g. vocals_mel_band_roformer)
+    and fills any single missing stem without overwriting an already-classified stem.
+    """
+    if "instrumental" not in stems_map and "other" in stems_map:
+        stems_map["instrumental"] = stems_map.pop("other")
+    if "vocals" not in stems_map or "instrumental" not in stems_map:
+        existing = [p for p in candidate_paths if p.exists()]
+        used = set(stems_map.values())
+        leftovers = [p for p in existing if p not in used]
+        if "vocals" not in stems_map and leftovers:
+            stems_map["vocals"] = leftovers.pop(0)
+        if "instrumental" not in stems_map and leftovers:
+            stems_map["instrumental"] = leftovers.pop(0)
+    return stems_map
+
+
 def transcode_stem_if_needed(src: Path, target_fmt: str, quality_key: str, out_dir: Path, stem_key: str) -> Path:
     fmt = target_fmt.lower()
     if fmt == "wav" and src.suffix.lower() == ".wav":
@@ -344,10 +393,8 @@ def separate_with_oom_fallback(
     stage_span: float = 1.0,
 ) -> tuple[list[Path], str]:
     chain = [quality_key]
-    if quality_key in ("fast", "balanced"):
+    if quality_key in ("fast", "balanced", "quality"):
         chain.extend(["low_vram_b2", "low_vram"])
-    elif quality_key == "quality":
-        chain.append("low_vram")
     elif quality_key != "low_vram":
         chain.append("low_vram")
 
@@ -423,23 +470,34 @@ def mix_instrumental_with_ffmpeg(non_vocal_paths: list[Path], out_path: Path, bi
     return out_path if out_path.exists() else None
 
 
-def classify_stem_name(filename: str) -> str | None:
-    low = filename.lower()
-    if "no_vocal" in low or "instrument" in low:
+def _match_stem_token(tok: str) -> str | None:
+    if "no_vocal" in tok or "novocal" in tok or "instrument" in tok:
         return "instrumental"
-    if "vocal" in low:
+    if "vocal" in tok:
         return "vocals"
-    if "drum" in low:
+    if "drum" in tok:
         return "drums"
-    if "bass" in low:
+    if "bass" in tok:
         return "bass"
-    if "guitar" in low:
+    if "guitar" in tok:
         return "guitar"
-    if "piano" in low:
+    if "piano" in tok:
         return "piano"
-    if "other" in low:
+    if "other" in tok:
         return "other"
     return None
+
+
+def classify_stem_name(filename: str) -> str | None:
+    """Extracts the stem label from audio-separator's `_(Stem)_Model.wav` pattern first
+    so model names like `vocals_mel_band_roformer` never misclassify `_(other)_` as vocals.
+    """
+    low = filename.lower()
+    for tok in reversed(re.findall(r"\(([^)]+)\)", low)):
+        matched = _match_stem_token(tok.strip())
+        if matched:
+            return matched
+    return _match_stem_token(low)
 
 
 WORKER_SCRIPT = Path("/tmp/naqi_gpu_worker.py")
@@ -509,14 +567,17 @@ def detect_key_bpm(audio_path: Path) -> tuple[int | None, str | None]:
     try:
         import librosa  # type: ignore
 
-        y, sr = librosa.load(str(audio_path), sr=22050, mono=True, duration=120.0)
+        # Fast 45s slice at 11.025 kHz (~1.5s on CPU instead of 15-25s for 120s @ 22 kHz).
+        y, sr = librosa.load(str(audio_path), sr=11025, mono=True, offset=20.0, duration=45.0)
+        if y.size < sr * 4:
+            y, sr = librosa.load(str(audio_path), sr=11025, mono=True, duration=45.0)
         if y.size < sr * 2:
             return None, None
         tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
         bpm_val = int(round(float(np.atleast_1d(tempo)[0])))
         if bpm_val < 40 or bpm_val > 240:
             bpm_val = None
-        chroma = librosa.feature.chroma_cqt(y=y, sr=sr).mean(axis=1)
+        chroma = librosa.feature.chroma_stft(y=y, sr=sr).mean(axis=1)
         best_score = -1e9
         best_key = None
         for i in range(12):
@@ -549,7 +610,7 @@ def run_ensemble_parallel(in_path: Path, out_dir: Path, quality_key: str, job_id
             k = classify_stem_name(p.name)
             if k and k not in m:
                 m[k] = p
-        return m
+        return normalize_two_stem_map(m, paths)
 
     if GPU_COUNT >= 2:
         print(f"[JOB {job_id}] Running T4x2 Parallel Ensemble: BS-RoFormer (GPU0) + Mel-RoFormer (GPU1)", flush=True)
@@ -612,9 +673,43 @@ def process_job_worker(
     spec = SUPPORTED_MODELS[effective_model_id]
     sep_fmt = _sep_format_for_target(output_format)
     all_resolved: list[Path] = []
+    sep_input = in_path
+    t_job_start = time.time()
+    norm_s = 0.0
+    gpu_s = 0.0
+    meta_result: dict[str, int | str | None] = {"bpm": None, "musical_key": None}
+    meta_thread: threading.Thread | None = None
 
     try:
+        if job_id in _cancelled_jobs:
+            _cancelled_jobs.discard(job_id)
+            cleanup_job_dir(job_dir)
+            return
+
+        t_norm = time.time()
+        sep_input = ensure_pcm_wav_input(in_path, job_dir)
+        norm_s = round(time.time() - t_norm, 2)
+        if sep_input != in_path:
+            print(f"[JOB {job_id}] Normalized input -> {in_path.suffix.lower()} WAV in {norm_s:.2f}s", flush=True)
+
+        # Compute Key/BPM in parallel on CPU while the GPU separates (adds 0s latency!).
+        def _bg_meta() -> None:
+            b, k = detect_key_bpm(sep_input)
+            meta_result["bpm"] = b
+            meta_result["musical_key"] = k
+            if b or k:
+                print(f"[JOB {job_id}] Meta (bg): BPM={b} | Key={k}", flush=True)
+                set_job(job_id, bpm=b, musical_key=k)
+
+        meta_thread = threading.Thread(target=_bg_meta, daemon=True)
+        meta_thread.start()
+
         with _sep_lock:
+            if job_id in _cancelled_jobs:
+                _cancelled_jobs.discard(job_id)
+                cleanup_job_dir(job_dir)
+                return
+
             set_job(job_id, status="loading_model", progress=2.0, step_text="", eta_s=None)
             t_sep = time.time()
             sep_span = 0.72 if effective_dereverb else 0.92
@@ -623,19 +718,19 @@ def process_job_worker(
             stems_map: dict[str, Path] = {}
             used_profile = quality_key
             if is_ensemble:
-                stems_map = run_ensemble_parallel(in_path, out_dir, quality_key, job_id, all_resolved)
+                stems_map = run_ensemble_parallel(sep_input, out_dir, quality_key, job_id, all_resolved)
                 print(f"[JOB {job_id}] Ensemble finished in {time.time() - t_sep:.1f}s | stems={list(stems_map.keys())}", flush=True)
             else:
                 try:
                     resolved_outputs, used_profile = separate_with_oom_fallback(
-                        spec["filename"], in_path, out_dir, quality_key, job_id, sep_fmt,
+                        spec["filename"], sep_input, out_dir, quality_key, job_id, sep_fmt,
                         stage_base=0.04, stage_span=sep_span,
                     )
                 except Exception as exc:
                     if effective_model_id == "karaoke_becruily":
                         print(f"[JOB {job_id}] karaoke_becruily unavailable ({exc}); falling back to Inst_HQ_5", flush=True)
                         resolved_outputs, used_profile = separate_with_oom_fallback(
-                            SUPPORTED_MODELS["inst_hq_5"]["filename"], in_path, out_dir, quality_key, job_id, sep_fmt,
+                            SUPPORTED_MODELS["inst_hq_5"]["filename"], sep_input, out_dir, quality_key, job_id, sep_fmt,
                             stage_base=0.04, stage_span=sep_span,
                         )
                     else:
@@ -662,13 +757,9 @@ def process_job_worker(
                         if inst_mix is not None:
                             stems_map["instrumental"] = inst_mix
                 else:
+                    normalize_two_stem_map(stems_map, resolved_outputs)
                     if "vocals" not in stems_map or "instrumental" not in stems_map:
-                        existing = [p for p in resolved_outputs if p.exists()]
-                        if len(existing) >= 2:
-                            stems_map["vocals"] = existing[0]
-                            stems_map["instrumental"] = existing[1]
-                        else:
-                            raise RuntimeError(f"Expected 2 stems, got: {[str(p) for p in resolved_outputs]}")
+                        raise RuntimeError(f"Expected 2 stems, got: {[str(p) for p in resolved_outputs]}")
 
             if effective_dereverb and "vocals" in stems_map:
                 set_job(job_id, status="dereverb", progress=76.0, step_text="", eta_s=None)
@@ -678,12 +769,14 @@ def process_job_worker(
                     stage_base=0.76, stage_span=0.20,
                 )
                 print(f"[JOB {job_id}] De-reverb took {time.time() - t_dr:.1f}s", flush=True)
+            gpu_s = round(time.time() - t_sep, 2)
 
-        bpm_val, musical_key = detect_key_bpm(stems_map.get("instrumental") or in_path)
-        if bpm_val or musical_key:
-            print(f"[JOB {job_id}] Meta: BPM={bpm_val} | Key={musical_key}", flush=True)
+        if job_id in _cancelled_jobs:
+            _cancelled_jobs.discard(job_id)
+            cleanup_job_dir(job_dir)
+            return
 
-        set_job(job_id, status="packing", progress=97.0, step_text="", eta_s=None, bpm=bpm_val, musical_key=musical_key)
+        set_job(job_id, status="packing", progress=97.0, step_text="", eta_s=None)
         t_pack = time.time()
         final_stems: dict[str, Path] = {}
         existing_items = [(k, p) for k, p in stems_map.items() if p.exists()]
@@ -700,7 +793,12 @@ def process_job_worker(
             for key, path in final_stems.items():
                 if path.exists():
                     zf.write(path, arcname=f"{key}{path.suffix.lower()}")
-        print(f"[JOB {job_id}] Pack+transcode took {time.time() - t_pack:.1f}s", flush=True)
+        pack_s = round(time.time() - t_pack, 2)
+        if meta_thread is not None:
+            meta_thread.join(timeout=0.5)
+        bpm_val = meta_result["bpm"]
+        musical_key = meta_result["musical_key"]
+        print(f"[JOB {job_id}] Pack+transcode took {pack_s:.1f}s", flush=True)
 
         # Remove any stem files written to cwd so /kaggle/working stays spotless.
         for p in set(all_resolved):
@@ -708,7 +806,11 @@ def process_job_worker(
                 p.unlink(missing_ok=True)
 
         size_mb = zip_path.stat().st_size / 1048576
-        print(f"[JOB {job_id}] READY ({size_mb:.2f} MB) | stems={list(stems_map.keys())}", flush=True)
+        total_s = round(time.time() - t_job_start, 2)
+        print(
+            f"[JOB {job_id}] READY ({size_mb:.2f} MB) | norm={norm_s}s gpu={gpu_s}s pack={pack_s}s total={total_s}s | stems={list(stems_map.keys())}",
+            flush=True,
+        )
         set_job(
             job_id,
             status="done",
@@ -718,8 +820,15 @@ def process_job_worker(
             zip_path=str(zip_path),
             size_mb=round(size_mb, 2),
             stems=list(stems_map.keys()),
+            bpm=bpm_val,
+            musical_key=musical_key,
+            norm_s=norm_s,
+            gpu_s=gpu_s,
+            pack_s=pack_s,
         )
         in_path.unlink(missing_ok=True)
+        if sep_input != in_path:
+            sep_input.unlink(missing_ok=True)
     except Exception as exc:
         print(f"[JOB {job_id}] FAILED: {exc}", flush=True)
         set_job(job_id, status="failed", error=str(exc))
@@ -911,6 +1020,9 @@ def get_job_status(job_id: str, authorization: str | None = Header(default=None)
             "bpm": job.get("bpm"),
             "musical_key": job.get("musical_key"),
             "elapsed_s": round(time.time() - job["created_at"], 1),
+            "norm_s": job.get("norm_s"),
+            "gpu_s": job.get("gpu_s"),
+            "pack_s": job.get("pack_s"),
             "size_mb": job["size_mb"],
             "stems": job["stems"],
             "error": job["error"],
@@ -944,6 +1056,7 @@ def download_job_result(job_id: str, authorization: str | None = Header(default=
 @app.delete("/jobs/{job_id}")
 def cancel_job(job_id: str, authorization: str | None = Header(default=None)):
     verify_token(authorization)
+    _cancelled_jobs.add(job_id)
     with _jobs_lock:
         job = _jobs.pop(job_id, None)
     if not job:

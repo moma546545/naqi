@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -22,7 +23,10 @@ data class CloudSeparationResult(
     val extraStemFiles: Map<String, File> = emptyMap(),
     val elapsedMs: Long,
     val bpm: Int? = null,
-    val musicalKey: String? = null
+    val musicalKey: String? = null,
+    val gpuWaitMs: Long = 0L,
+    val downloadMs: Long = 0L,
+    val serverGpuSeconds: Double? = null
 )
 
 data class CloudProgressUpdate(
@@ -150,6 +154,7 @@ object CloudSeparatorClient {
             val sizeMb = if (statusJson.isNull("size_mb")) null else statusJson.optDouble("size_mb")
             val bpmVal = if (statusJson.isNull("bpm")) null else statusJson.optInt("bpm").takeIf { it > 0 }
             val keyVal = if (statusJson.isNull("musical_key")) null else statusJson.optString("musical_key").takeIf { it.isNotBlank() }
+            val serverGpuS = if (statusJson.isNull("gpu_s")) null else statusJson.optDouble("gpu_s").takeIf { it >= 0.0 }
 
             val mappedGpu = if (serverPct >= 0.0) {
                 (0.26f + (serverPct.toFloat().coerceIn(0f, 100f) / 100f) * 0.52f).coerceIn(0.26f, 0.78f)
@@ -168,23 +173,28 @@ object CloudSeparatorClient {
                 "dereverb" -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, "إزالة الصدى$stepSuffix", etaS))
                 "packing" -> onProgress(CloudProgressUpdate(maxOf(lastGpuProgress, 0.77f), 1, "ضغط المسارات بسرعة…", etaS))
                 "done" -> {
+                    val gpuDoneMs = System.currentTimeMillis()
                     val label = sizeMb?.let { "تنزيل المسارات (${"%.1f".format(it)} MB)…" } ?: "تنزيل المسارات…"
                     onProgress(CloudProgressUpdate(0.78f, 2, label, null))
                     val bundle = downloadWithRetry(base, token, jobId, workDir, sizeMb, onProgress)
+                    val dlDoneMs = System.currentTimeMillis()
                     return@withContext CloudSeparationResult(
                         jobId = jobId,
                         vocalsFile = bundle.vocalsFile,
                         instrumentalFile = bundle.instrumentalFile,
                         extraStemFiles = bundle.extraStems,
-                        elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L),
+                        elapsedMs = (dlDoneMs - startedAtMs).coerceAtLeast(1L),
                         bpm = bpmVal,
-                        musicalKey = keyVal
+                        musicalKey = keyVal,
+                        gpuWaitMs = (gpuDoneMs - startedAtMs).coerceAtLeast(0L),
+                        downloadMs = (dlDoneMs - gpuDoneMs).coerceAtLeast(0L),
+                        serverGpuSeconds = serverGpuS
                     )
                 }
                 "failed" -> error(statusJson.optString("error", "فشل الفصل على السيرفر."))
                 else -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, "معالجة ($status)…", etaS))
             }
-            delay(1000L)
+            delay(1500L)
         }
         error("انتهى وقت الانتظار على السيرفر.")
     }
@@ -258,13 +268,13 @@ object CloudSeparatorClient {
 
         try {
             val uploadStartMs = System.currentTimeMillis()
-            DataOutputStream(BufferedOutputStream(conn.outputStream, 128 * 1024)).use { out ->
+            DataOutputStream(BufferedOutputStream(conn.outputStream, 256 * 1024)).use { out ->
                 out.write(headerBytes)
                 val totalBytes = audioFile.length().coerceAtLeast(1L)
                 var sentBytes = 0L
                 var lastReportMs = 0L
                 FileInputStream(audioFile).use { fis ->
-                    val buf = ByteArray(128 * 1024)
+                    val buf = ByteArray(256 * 1024)
                     while (true) {
                         val read = fis.read(buf)
                         if (read <= 0) break
@@ -462,8 +472,8 @@ object CloudSeparatorClient {
             var instFile: File? = null
             val extraStems = linkedMapOf<String, File>()
 
-            ZipInputStream(conn.inputStream).use { zis ->
-                val buf = ByteArray(128 * 1024)
+            ZipInputStream(BufferedInputStream(conn.inputStream, 256 * 1024)).use { zis ->
+                val buf = ByteArray(256 * 1024)
                 while (true) {
                     val entry = zis.nextEntry ?: break
                     val lower = entry.name.lowercase()
@@ -480,7 +490,7 @@ object CloudSeparatorClient {
                     }
                     if (stemKey != null) {
                         val target = File(workDir, "${stemKey}_dl.$ext")
-                        BufferedOutputStream(FileOutputStream(target), 128 * 1024).use { fos ->
+                        BufferedOutputStream(FileOutputStream(target), 256 * 1024).use { fos ->
                             while (true) {
                                 val read = zis.read(buf)
                                 if (read <= 0) break

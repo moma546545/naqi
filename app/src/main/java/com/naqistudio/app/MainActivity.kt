@@ -45,9 +45,8 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
 
         setContent {
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                NaqiStudioTheme {
-                    MainScreen(
+            NaqiStudioTheme(settings = vm.appSettings) {
+                MainScreen(
                         vm = vm,
                         onPickAudio = { audioPicker.launch(arrayOf("audio/*")) },
                         onPickVideo = { videoPicker.launch(arrayOf("video/*")) },
@@ -63,7 +62,6 @@ class MainActivity : ComponentActivity() {
                         onScanServerQr = ::scanServerQr,
                         onShareLastExport = ::shareLastExport
                     )
-                }
             }
         }
     }

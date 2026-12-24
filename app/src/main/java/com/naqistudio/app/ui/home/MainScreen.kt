@@ -49,6 +49,7 @@ import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -113,6 +114,7 @@ import com.naqistudio.app.ml.cloud.CloudOutputFormat
 import com.naqistudio.app.ml.cloud.CloudPreset
 import com.naqistudio.app.ml.cloud.CloudQuality
 import com.naqistudio.app.ui.NaqiViewModel
+import com.naqistudio.app.ui.settings.SettingsScreen
 import com.naqistudio.app.ui.studio.StudioScreen
 import com.naqistudio.app.ui.theme.GapCrimson
 import com.naqistudio.app.ui.theme.GlassSheet
@@ -125,6 +127,13 @@ import com.naqistudio.app.ui.theme.InkMuted
 import com.naqistudio.app.ui.theme.InkPrimary
 import com.naqistudio.app.ui.theme.InkSubtle
 import com.naqistudio.app.ui.theme.LedIndicator
+import com.naqistudio.app.ui.theme.LocalAppStrings
+import com.naqistudio.app.ui.theme.LocalNaqiAccent
+import com.naqistudio.app.ui.theme.LocalNaqiAmoled
+import com.naqistudio.app.ui.theme.LocalNaqiCompact
+import com.naqistudio.app.ui.theme.LocalNaqiGlow
+import com.naqistudio.app.ui.theme.LocalNaqiHaptics
+import com.naqistudio.app.ui.theme.LocalNaqiStageBg
 import com.naqistudio.app.ui.theme.MonoReadoutBrightStyle
 import com.naqistudio.app.ui.theme.MonoReadoutStyle
 import com.naqistudio.app.ui.theme.PatchWaveformGlyph
@@ -264,6 +273,14 @@ fun MainScreen(
                     onShareLastExport = onShareLastExport
                 )
             }
+            // Full-screen Settings screen (Language, Appearance, Cloud QR, Defaults, Storage, Updates)
+            vm.selectedTab == 3 -> {
+                SettingsScreen(
+                    vm = vm,
+                    onBack = { vm.refreshProjectsAndStorage(); vm.selectTab(0) },
+                    onScanQr = onScanServerQr
+                )
+            }
             // Default Home = Clean Moises Song Library + Floating Glass Dock + White '+' Button
             else -> {
                 LibraryHomeScreen(
@@ -271,7 +288,7 @@ fun MainScreen(
                     serverReady = serverReady,
                     onOpenProject = vm::openProjectInStudio,
                     onOpenImport = { showImportSheet = true },
-                    onOpenSettings = { vm.refreshProjectsAndStorage(); showSettingsSheet = true },
+                    onOpenSettings = { vm.refreshProjectsAndStorage(); vm.selectTab(3) },
                     onOpenMixer = {
                         if (vm.activeProject != null) vm.selectTab(2)
                         else vm.savedProjects.firstOrNull()?.let { vm.openProjectInStudio(it) }
@@ -354,16 +371,26 @@ private fun LibraryHomeScreen(
         matchesType && matchesQuery
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(StageBlack)) {
-        // Subtle ambient midnight glow
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(GlowOcean.copy(alpha = 0.28f), Color.Transparent),
-                    center = Offset(size.width * 0.8f, size.height * 0.0f),
-                    radius = size.width * 0.95f
+    val s = LocalAppStrings.current
+    val accent = LocalNaqiAccent.current
+    val glow = LocalNaqiGlow.current
+    val stageBg = LocalNaqiStageBg.current
+    val amoled = LocalNaqiAmoled.current
+    val compact = LocalNaqiCompact.current
+    val hapticsEnabled = LocalNaqiHaptics.current
+
+    Box(modifier = Modifier.fillMaxSize().background(stageBg)) {
+        // Subtle ambient midnight glow (hidden on pure AMOLED black)
+        if (!amoled) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(glow.copy(alpha = 0.28f), Color.Transparent),
+                        center = Offset(size.width * 0.8f, size.height * 0.0f),
+                        radius = size.width * 0.95f
+                    )
                 )
-            )
+            }
         }
 
         Column(
@@ -380,8 +407,8 @@ private fun LibraryHomeScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column {
-                    Text("نقي ستوديو", style = MaterialTheme.typography.bodySmall, color = InkMuted)
-                    Text("الأغاني", style = MaterialTheme.typography.headlineSmall.copy(fontSize = 28.sp))
+                    Text(s.appName, style = MaterialTheme.typography.bodySmall, color = InkMuted)
+                    Text(s.songsTitle, style = MaterialTheme.typography.headlineSmall.copy(fontSize = 28.sp))
                 }
                 Row(
                     modifier = Modifier
@@ -394,7 +421,7 @@ private fun LibraryHomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
                     LedIndicator(active = serverReady, activeColor = StemVocals, inactiveColor = StemDrums)
-                    Text(if (serverReady) "GPU جاهز" else "ربط السيرفر", style = MaterialTheme.typography.labelMedium)
+                    Text(if (serverReady) s.gpuReady else s.pairServer, style = MaterialTheme.typography.labelMedium)
                 }
             }
 
@@ -414,7 +441,7 @@ private fun LibraryHomeScreen(
                 Icon(Icons.Outlined.Search, null, tint = InkMuted, modifier = Modifier.size(18.dp))
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     if (vm.searchQuery.isEmpty()) {
-                        Text("ابحث باسم الأغنية أو الفيديو…", style = MaterialTheme.typography.bodySmall, color = InkSubtle)
+                        Text(s.searchHint, style = MaterialTheme.typography.bodySmall, color = InkSubtle)
                     }
                     BasicTextField(
                         value = vm.searchQuery,
@@ -436,13 +463,13 @@ private fun LibraryHomeScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
-                    val filters = listOf("all" to "الكل", "songs" to "أغاني", "video" to "فيديو", "podcast" to "بودكاست")
+                    val filters = listOf("all" to s.filterAll, "songs" to s.filterSongs, "video" to s.filterVideo, "podcast" to s.filterPodcast)
                     items(filters) { (id, lbl) ->
                         val sel = vm.libraryFilter == id
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(if (sel) InkPrimary else GlassSoft)
+                                .background(if (sel) accent else GlassSoft)
                                 .clickable { vm.updateLibraryFilter(id) }
                                 .padding(horizontal = 14.dp, vertical = 7.dp)
                         ) {
@@ -470,10 +497,10 @@ private fun LibraryHomeScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.weight(1f)) {
-                            Text("تحديث جديد متاح • ${rel.tagName}", style = MaterialTheme.typography.titleMedium, color = StemVocals)
+                            Text("${s.updateReady} • ${rel.tagName}", style = MaterialTheme.typography.titleMedium, color = StemVocals)
                             Text(
-                                if (vm.isDownloadingUpdate) "جاري التنزيل: ${(vm.updateDownloadProgress * 100).toInt()}%"
-                                else (vm.updateStatusText ?: "اضغط لتحديث التطبيق مع حفظ كل مشاريعك"),
+                                if (vm.isDownloadingUpdate) "${(vm.updateDownloadProgress * 100).toInt()}%"
+                                else (vm.updateStatusText ?: ""),
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
@@ -483,7 +510,7 @@ private fun LibraryHomeScreen(
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = StemVocals, contentColor = StageBlack)
                         ) {
-                            Text(if (vm.isDownloadingUpdate) "تنزيل…" else "تحديث الآن", fontWeight = FontWeight.Bold)
+                            Text(if (vm.isDownloadingUpdate) s.downloading else s.updateNow, fontWeight = FontWeight.Bold)
                         }
                     }
                     if (vm.isDownloadingUpdate) {
@@ -511,8 +538,8 @@ private fun LibraryHomeScreen(
                         .padding(14.dp)
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("اربط سيرفر Kaggle المجاني في 30 ثانية", style = MaterialTheme.typography.titleMedium, color = StemMusic)
-                        Text("1. افتح Kaggle واختر GPU T4 x2 + Internet ON  •  2. الصق kaggle_server.py وشغّله  •  3. اضغط هنا وامسح الـ QR", style = MaterialTheme.typography.bodySmall)
+                        Text(s.onboardingTitle, style = MaterialTheme.typography.titleMedium, color = accent)
+                        Text(s.onboardingBody, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
@@ -544,9 +571,9 @@ private fun LibraryHomeScreen(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         PatchWaveformGlyph(modifier = Modifier.size(62.dp))
                         Spacer(Modifier.height(16.dp))
-                        Text(if (vm.savedProjects.isEmpty()) "ابدأ أول أغنية أو فيديو" else "مفيش نتائج مطابقة", style = MaterialTheme.typography.titleMedium)
+                        Text(if (vm.savedProjects.isEmpty()) s.emptyTitle else s.emptyNoMatch, style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(6.dp))
-                        Text("اضغط + تحت عشان تضيف ملف وتفصله في ثواني", style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
+                        Text(s.emptySubtitle, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
                     }
                 }
             } else {
@@ -571,7 +598,7 @@ private fun LibraryHomeScreen(
                                     )
                                     .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(24.dp))
                                     .clickable {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         onOpenProject(hero)
                                     }
                                     .padding(16.dp)
@@ -581,11 +608,11 @@ private fun LibraryHomeScreen(
                                         modifier = Modifier
                                             .size(58.dp)
                                             .clip(RoundedCornerShape(16.dp))
-                                            .background(Brush.linearGradient(listOf(StemMusic, Color(0xFF0369A1)))),
+                                            .background(Brush.linearGradient(listOf(accent, Color(0xFF0369A1)))),
                                         contentAlignment = Alignment.Center
                                     ) { PatchWaveformGlyph(modifier = Modifier.size(30.dp), colorTop = InkPrimary, colorBottom = InkPrimary.copy(alpha = 0.7f)) }
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text("كمّل شغلك", style = MaterialTheme.typography.labelMedium, color = StemMusic)
+                                        Text(s.continueWork, style = MaterialTheme.typography.labelMedium, color = accent)
                                         Text(hero.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
                                         Text(
                                             if (heroSize > 0L) "${presetBadge(hero)} • ${AudioGainUtils.formatSizeMb(heroSize)}" else presetBadge(hero),
@@ -611,14 +638,14 @@ private fun LibraryHomeScreen(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(18.dp))
                                 .clickable { onOpenProject(proj) }
-                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                                .padding(vertical = if (compact) 4.dp else 8.dp, horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(54.dp)
-                                    .clip(RoundedCornerShape(16.dp))
+                                    .size(if (compact) 42.dp else 54.dp)
+                                    .clip(RoundedCornerShape(if (compact) 12.dp else 16.dp))
                                     .background(Brush.linearGradient(coverColors)),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -691,8 +718,8 @@ private fun LibraryHomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(Icons.Outlined.LibraryMusic, null, tint = InkPrimary, modifier = Modifier.size(19.dp))
-                    Text("الأغاني", style = MaterialTheme.typography.labelMedium, color = InkPrimary)
+                    Icon(Icons.Outlined.LibraryMusic, null, tint = accent, modifier = Modifier.size(19.dp))
+                    Text(s.navSongs, style = MaterialTheme.typography.labelMedium, color = InkPrimary)
                 }
                 Box(Modifier.width(1.dp).height(20.dp).background(GlassStroke))
                 Row(
@@ -701,7 +728,7 @@ private fun LibraryHomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(Icons.Outlined.Equalizer, null, tint = InkMuted, modifier = Modifier.size(19.dp))
-                    Text("الميكسر", style = MaterialTheme.typography.labelMedium, color = InkMuted)
+                    Text(s.navMixer, style = MaterialTheme.typography.labelMedium, color = InkMuted)
                 }
                 Box(Modifier.width(1.dp).height(20.dp).background(GlassStroke))
                 Row(
@@ -709,8 +736,8 @@ private fun LibraryHomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(Icons.Outlined.QrCodeScanner, null, tint = InkMuted, modifier = Modifier.size(18.dp))
-                    Text("QR", style = MonoReadoutStyle)
+                    Icon(Icons.Outlined.Settings, null, tint = InkMuted, modifier = Modifier.size(19.dp))
+                    Text(s.navSettings, style = MaterialTheme.typography.labelMedium, color = InkMuted)
                 }
             }
 
@@ -763,25 +790,31 @@ private fun SeparatingProgressScreen(
             nowMs = System.currentTimeMillis()
         }
     }
+    val s = LocalAppStrings.current
+    val accent = LocalNaqiAccent.current
+    val stageBg = LocalNaqiStageBg.current
+    val amoled = LocalNaqiAmoled.current
     val elapsedSec = if (state.startedAtMs > 0L) ((nowMs - state.startedAtMs) / 1000L).coerceAtLeast(0L) else 0L
-    val phases = listOf("رفع", "GPU", "تنزيل", "تجهيز")
-    val activePhaseLabel = phases.getOrElse(state.phaseIndex) { "GPU" }
+    val phases = listOf(s.phaseUpload, s.phaseGpu, s.phaseDownload, s.phasePrep)
+    val activePhaseLabel = phases.getOrElse(state.phaseIndex) { s.phaseGpu }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(StageBlack)
+            .background(stageBg)
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(StemMusic.copy(alpha = 0.24f), GlowMint.copy(alpha = 0.12f), Color.Transparent),
-                    center = Offset(size.width * 0.5f, size.height * 0.42f),
-                    radius = size.width * 0.9f * pulse
+        if (!amoled) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(accent.copy(alpha = 0.24f), GlowMint.copy(alpha = 0.12f), Color.Transparent),
+                        center = Offset(size.width * 0.5f, size.height * 0.42f),
+                        radius = size.width * 0.9f * pulse
+                    )
                 )
-            )
+            }
         }
 
         Column(
@@ -790,8 +823,8 @@ private fun SeparatingProgressScreen(
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("جاري المعالجة", style = MaterialTheme.typography.titleMedium)
-                Text(activePhaseLabel, style = MonoReadoutBrightStyle.copy(color = StemMusic))
+                Text(s.processingTitle, style = MaterialTheme.typography.titleMedium)
+                Text(activePhaseLabel, style = MonoReadoutBrightStyle.copy(color = accent))
             }
 
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -898,7 +931,7 @@ private fun SeparatingProgressScreen(
                 Text(title, style = MaterialTheme.typography.bodySmall, maxLines = 1)
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    "تقدر تقفل التطبيق، وهنبعتلك إشعار أول ما يجهز.",
+                    s.bgHint,
                     style = MaterialTheme.typography.bodySmall,
                     color = InkSubtle,
                     textAlign = TextAlign.Center
@@ -911,7 +944,7 @@ private fun SeparatingProgressScreen(
                 shape = RoundedCornerShape(18.dp),
                 border = BorderStroke(1.dp, GapCrimson.copy(alpha = 0.55f))
             ) {
-                Text("إلغاء المهمة", color = GapCrimson, fontWeight = FontWeight.SemiBold)
+                Text(s.cancelJob, color = GapCrimson, fontWeight = FontWeight.SemiBold)
             }
         }
     }

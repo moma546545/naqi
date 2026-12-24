@@ -57,7 +57,7 @@ PRESET_CONFIGS = {
 QUALITY_PARAMS = {
     "fast": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 4, "overlap": 1, "pitch_shift": 0},
     "balanced": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 4, "overlap": 2, "pitch_shift": 0},
-    "quality": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 2, "overlap": 4, "pitch_shift": 0},
+    "quality": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 4, "overlap": 3, "pitch_shift": 0},
     "low_vram": {"segment_size": 128, "override_model_segment_size": True, "batch_size": 1, "overlap": 1, "pitch_shift": 0},
 }
 
@@ -76,23 +76,81 @@ volume = modal.Volume.from_name("naqi-studio-models", create_if_missing=True)
 app = modal.App(APP_NAME, image=image)
 
 
-def _classify_stem_name(filename: str) -> str | None:
-    low = filename.lower()
-    if "no_vocal" in low or "instrument" in low:
+_SAFE_WAV_SUBTYPES = frozenset({"PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE"})
+_LOSSY_EXTS = frozenset({".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wma"})
+
+
+def _ensure_pcm_wav_input(in_path: Path, tmp_dir: Path) -> Path:
+    """Normalizes non-PCM inputs (MP3/M4A/OGG/FLAC) to WAV before separation.
+
+    audio-separator >=0.49 with use_soundfile=True + output_format="WAV" reuses the
+    input file's soundfile subtype (e.g. MPEG_LAYER_III) when writing output WAVs.
+    """
+    try:
+        import soundfile as sf
+
+        info = sf.info(str(in_path))
+        if info.format == "WAV" and info.subtype in _SAFE_WAV_SUBTYPES:
+            return in_path
+    except Exception:
+        pass
+    codec = "pcm_s16le" if in_path.suffix.lower() in _LOSSY_EXTS else "pcm_s24le"
+    wav_path = tmp_dir / "input_pcm.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-threads", "0", "-i", str(in_path),
+            "-c:a", codec, str(wav_path),
+        ],
+        check=True,
+    )
+    return wav_path
+
+
+def _normalize_two_stem_map(stems_map: dict[str, Path], candidate_paths: list[Path]) -> dict[str, Path]:
+    if "instrumental" not in stems_map and "other" in stems_map:
+        stems_map["instrumental"] = stems_map.pop("other")
+    if "vocals" not in stems_map or "instrumental" not in stems_map:
+        existing = [p for p in candidate_paths if p.exists()]
+        used = set(stems_map.values())
+        leftovers = [p for p in existing if p not in used]
+        if "vocals" not in stems_map and leftovers:
+            stems_map["vocals"] = leftovers.pop(0)
+        if "instrumental" not in stems_map and leftovers:
+            stems_map["instrumental"] = leftovers.pop(0)
+    return stems_map
+
+
+def _match_stem_token(tok: str) -> str | None:
+    if "no_vocal" in tok or "novocal" in tok or "instrument" in tok:
         return "instrumental"
-    if "vocal" in low:
+    if "vocal" in tok:
         return "vocals"
-    if "drum" in low:
+    if "drum" in tok:
         return "drums"
-    if "bass" in low:
+    if "bass" in tok:
         return "bass"
-    if "guitar" in low:
+    if "guitar" in tok:
         return "guitar"
-    if "piano" in low:
+    if "piano" in tok:
         return "piano"
-    if "other" in low:
+    if "other" in tok:
         return "other"
     return None
+
+
+def _classify_stem_name(filename: str) -> str | None:
+    """Extracts the stem label from audio-separator's `_(Stem)_Model.wav` pattern first
+    so model names like `vocals_mel_band_roformer` never misclassify `_(other)_` as vocals.
+    """
+    import re
+
+    low = filename.lower()
+    for tok in reversed(re.findall(r"\(([^)]+)\)", low)):
+        matched = _match_stem_token(tok.strip())
+        if matched:
+            return matched
+    return _match_stem_token(low)
 
 
 @app.cls(
@@ -204,11 +262,12 @@ class SeparatorService:
             tmp = Path(tmp_dir)
             in_path = tmp / f"input{input_suffix}"
             in_path.write_bytes(audio_bytes)
+            sep_input = _ensure_pcm_wav_input(in_path, tmp)
 
             out_dir = tmp / "out"
             out_dir.mkdir()
 
-            resolved, used_profile = self._separate_with_oom_fallback(spec["filename"], in_path, out_dir, quality_key)
+            resolved, used_profile = self._separate_with_oom_fallback(spec["filename"], sep_input, out_dir, quality_key)
             stems_map: dict[str, Path] = {}
             for p in resolved:
                 if not p.exists():
@@ -222,29 +281,26 @@ class SeparatorService:
                     raise RuntimeError(f"Expected multi-stems, got: {[str(p) for p in resolved]}")
                 non_vocals = [p for k, p in stems_map.items() if k not in ("vocals", "instrumental") and p.exists()]
                 if "instrumental" not in stems_map and non_vocals:
-                    mix_out = out_dir / "instrumental_mix.mp3"
+                    mix_out = out_dir / "instrumental_mix.wav"
                     if len(non_vocals) == 1:
                         shutil.copy2(non_vocals[0], mix_out)
                     else:
-                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-threads", "0"]
                         for p in non_vocals:
                             cmd.extend(["-i", str(p)])
                         labels = "".join(f"[{i}:a]" for i in range(len(non_vocals)))
                         cmd.extend([
                             "-filter_complex",
                             f"{labels}amix=inputs={len(non_vocals)}:duration=longest:normalize=0,alimiter=limit=0.95",
-                            "-c:a", "libmp3lame", "-b:a", {"fast": "128k", "balanced": "192k", "quality": "320k"}.get(used_profile, "192k"), str(mix_out),
+                            "-c:a", "pcm_s24le", str(mix_out),
                         ])
                         subprocess.run(cmd, check=True)
                     if mix_out.exists():
                         stems_map["instrumental"] = mix_out
             else:
+                _normalize_two_stem_map(stems_map, resolved)
                 if "vocals" not in stems_map or "instrumental" not in stems_map:
-                    candidates = [p for p in resolved if p.exists()]
-                    if len(candidates) >= 2:
-                        stems_map["vocals"], stems_map["instrumental"] = candidates[0], candidates[1]
-                    else:
-                        raise RuntimeError(f"Expected 2 stems, got: {[str(p) for p in resolved]}")
+                    raise RuntimeError(f"Expected 2 stems, got: {[str(p) for p in resolved]}")
 
             if eff_dereverb and "vocals" in stems_map:
                 for candidate in (DEREVERB_MODEL, DEREVERB_FALLBACK):

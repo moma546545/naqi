@@ -4,13 +4,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import com.naqistudio.app.R
+import com.naqistudio.app.data.AppSettings
 
 // Naqi Studio v2 — Moises usability × Apple Music ambient dark depth.
 val StageBlack = Color(0xFF060709)
@@ -124,10 +128,32 @@ private val NaqiTypography = Typography(
 )
 
 @Composable
-fun NaqiStudioTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = NaqiDarkColors,
-        typography = NaqiTypography,
-        content = content
+fun NaqiStudioTheme(
+    settings: AppSettings = AppSettings(),
+    content: @Composable () -> Unit
+) {
+    val isEn = settings.isEnglish
+    val accent = Color(settings.accent.primaryHex)
+    val glow = Color(settings.accent.glowHex)
+    val stageBg = if (settings.amoledBlack) Color.Black else StageBlack
+    val colorScheme = NaqiDarkColors.copy(
+        secondary = accent,
+        background = stageBg
     )
+    CompositionLocalProvider(
+        LocalLayoutDirection provides if (isEn) LayoutDirection.Ltr else LayoutDirection.Rtl,
+        LocalAppStrings provides if (isEn) EnglishStrings else ArabicStrings,
+        LocalNaqiAccent provides accent,
+        LocalNaqiGlow provides glow,
+        LocalNaqiStageBg provides stageBg,
+        LocalNaqiAmoled provides settings.amoledBlack,
+        LocalNaqiHaptics provides settings.hapticsEnabled,
+        LocalNaqiCompact provides settings.compactLibrary
+    ) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = NaqiTypography,
+            content = content
+        )
+    }
 }

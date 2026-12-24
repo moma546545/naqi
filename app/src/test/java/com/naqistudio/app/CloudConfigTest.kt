@@ -60,4 +60,13 @@ class CloudConfigTest {
         assertEquals(com.naqistudio.app.ml.cloud.CloudOutputFormat.WAV, com.naqistudio.app.ml.cloud.CloudOutputFormat.fromId("wav"))
         assertEquals(com.naqistudio.app.ml.cloud.CloudOutputFormat.MP3, com.naqistudio.app.ml.cloud.CloudOutputFormat.fromId("nope"))
     }
+
+    @Test
+    fun resolvesAppLanguageAndAccentSettings() {
+        assertTrue(com.naqistudio.app.data.AppLanguage.EN.resolveIsEnglish())
+        assertFalse(com.naqistudio.app.data.AppLanguage.AR.resolveIsEnglish())
+        assertEquals(com.naqistudio.app.data.AppAccent.EMERALD, com.naqistudio.app.data.AppAccent.fromId("emerald"))
+        assertEquals(com.naqistudio.app.data.AppAccent.CYAN, com.naqistudio.app.data.AppAccent.fromId("unknown"))
+        assertTrue(com.naqistudio.app.data.AppSettings(languageId = "en").isEnglish)
+    }
 }

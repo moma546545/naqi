@@ -31,6 +31,9 @@ import com.naqistudio.app.data.StudioProject
 import com.naqistudio.app.ml.vad.GapDetectionMode
 import com.naqistudio.app.ml.vad.GapDetectorConfig
 import com.naqistudio.app.ml.vad.GapRemoverEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import java.io.File
 
 /**
@@ -82,25 +85,37 @@ class JobWatchWorker(
 
             runCatching { setForeground(createForegroundInfo(active.title, 94, "تجهيز المسارات…")) }
 
-            val vocMp3 = AudioDecodeHelper.ensureWavStem(
-                applicationContext, res.vocalsFile, vocWav, workDir, "voc_w.f32",
-                keepRawMp3Path = File(workDir, "vocals_src.mp3")
-            )
-            val instMp3 = AudioDecodeHelper.ensureWavStem(
-                applicationContext, res.instrumentalFile, instWav, workDir, "inst_w.f32",
-                keepRawMp3Path = File(workDir, "instrumental_src.mp3")
-            )
-
             val extraWavs = linkedMapOf<String, String>()
             val extraMp3s = linkedMapOf<String, String>()
-            for ((stemKey, file) in res.extraStemFiles) {
-                val targetWav = File(workDir, "$stemKey.wav")
-                val savedMp3 = AudioDecodeHelper.ensureWavStem(
-                    applicationContext, file, targetWav, workDir, "${stemKey}_w.f32",
-                    keepRawMp3Path = File(workDir, "${stemKey}_src.mp3")
-                )
-                extraWavs[stemKey] = targetWav.absolutePath
-                if (savedMp3 != null) extraMp3s[stemKey] = savedMp3.absolutePath
+            val (vocMp3, instMp3) = coroutineScope {
+                val vDef = async(Dispatchers.IO) {
+                    AudioDecodeHelper.ensureWavStem(
+                        applicationContext, res.vocalsFile, vocWav, workDir, "voc_w.f32",
+                        keepRawMp3Path = File(workDir, "vocals_src.mp3")
+                    )
+                }
+                val iDef = async(Dispatchers.IO) {
+                    AudioDecodeHelper.ensureWavStem(
+                        applicationContext, res.instrumentalFile, instWav, workDir, "inst_w.f32",
+                        keepRawMp3Path = File(workDir, "instrumental_src.mp3")
+                    )
+                }
+                val eDefs = res.extraStemFiles.map { (stemKey, file) ->
+                    async(Dispatchers.IO) {
+                        val targetWav = File(workDir, "$stemKey.wav")
+                        val savedMp3 = AudioDecodeHelper.ensureWavStem(
+                            applicationContext, file, targetWav, workDir, "${stemKey}_w.f32",
+                            keepRawMp3Path = File(workDir, "${stemKey}_src.mp3")
+                        )
+                        Triple(stemKey, targetWav.absolutePath, savedMp3?.absolutePath)
+                    }
+                }
+                for (ed in eDefs) {
+                    val (k, wp, mp) = ed.await()
+                    extraWavs[k] = wp
+                    if (mp != null) extraMp3s[k] = mp
+                }
+                vDef.await() to iDef.await()
             }
 
             if (!origWav.exists()) {

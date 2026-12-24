@@ -34,6 +34,8 @@ import com.naqistudio.app.core.update.AppUpdater
 import com.naqistudio.app.BuildConfig
 import com.naqistudio.app.core.video.VideoAudioReplacer
 import com.naqistudio.app.core.video.VideoSegmentCutter
+import com.naqistudio.app.data.AppSettings
+import com.naqistudio.app.data.AppSettingsStore
 import com.naqistudio.app.data.ProjectStore
 import com.naqistudio.app.data.StudioProject
 import com.naqistudio.app.ml.cloud.ActiveCloudJob
@@ -69,6 +71,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
 
     private val appContext get() = getApplication<Application>()
     private val projectStore = ProjectStore(File(app.filesDir, "projects"))
+    private val appSettingsStore = AppSettingsStore(app)
     private val cloudConfigStore = CloudConfigStore(app)
     private val activeJobStore = ActiveJobStore(app)
 
@@ -90,6 +93,8 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     private var activeCloudTask: Job? = null
 
     var cloudConfig by mutableStateOf(cloudConfigStore.load())
+        private set
+    var appSettings by mutableStateOf(appSettingsStore.load())
         private set
     var cloudTestMessage by mutableStateOf<String?>(null)
         private set
@@ -289,6 +294,11 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     fun updateCloudConfig(cfg: CloudConfig) {
         cloudConfig = cfg
         cloudConfigStore.save(cfg)
+    }
+
+    fun updateAppSettings(settings: AppSettings) {
+        appSettings = settings
+        appSettingsStore.save(settings)
     }
 
     fun onQrScanned(raw: String) {
@@ -507,8 +517,9 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             }.onSuccess { (project, elapsedMs) ->
-                separationState = SeparationUiState(isRunning = false, progress = 1f, statusText = "تم في ${"%.1f".format(elapsedMs / 1000f)} ثانية")
-                snackbarMessage = "اكتمل الفصل في ${"%.1f".format(elapsedMs / 1000f)} ث"
+                val summary = lastTimingSummary ?: "تم في ${"%.1f".format(elapsedMs / 1000f)} ثانية"
+                separationState = SeparationUiState(isRunning = false, progress = 1f, statusText = summary)
+                snackbarMessage = summary
                 refreshProjectsAndStorage()
                 openProjectInStudio(project)
             }.onFailure { err ->
@@ -608,22 +619,25 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             val copied = File(workDir, "source_upload.$ext")
             withContext(Dispatchers.IO) {
                 appContext.contentResolver.openInputStream(Uri.parse(media.uriString))?.use { src ->
-                    copied.outputStream().use { dst -> src.copyTo(dst, 128 * 1024) }
+                    copied.outputStream().use { dst -> src.copyTo(dst, 256 * 1024) }
                 } ?: error("تعذّر قراءة الملف.")
             }
             val copiedMb = copied.length() / 1048576.0
-            if (!wantsLossless && !alreadyCompact && copiedMb > 14.0) {
-                // Big WAV/FLAC -> compress to transparent AAC 256k (~5-6 MB) for 6-8x faster upload!
+            val shouldCompressLossy = !wantsLossless && alreadyCompact && copiedMb > 7.5 && ext != "opus" && ext != "ogg"
+            val shouldCompressBigLossless = !wantsLossless && !alreadyCompact && copiedMb > 14.0
+            if (shouldCompressBigLossless || shouldCompressLossy) {
+                val targetBitrate = if (shouldCompressLossy) 160_000 else 224_000
+                // Compress big WAV/FLAC or 320k MP3 (>7.5 MB) to transparent AAC (~4.5-6 MB) for much faster upload.
                 onProgress(CloudProgressUpdate(0.03f, 0, "ضغط ذكي للرفع السريع (${"%.0f".format(copiedMb)} MB)…"))
                 val fastM4a = runCatching {
                     val tmpWav = File(workDir, "_up_tmp.wav")
                     MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.fromFile(copied), tmpWav)
                     val outM4a = File(workDir, "_upload_fast.m4a")
-                    AacM4aExporter.exportFromWav(tmpWav, outM4a, bitrateBps = 256_000)
+                    AacM4aExporter.exportFromWav(tmpWav, outM4a, bitrateBps = targetBitrate)
                     tmpWav.delete()
                     outM4a
                 }.getOrNull()
-                if (fastM4a != null && fastM4a.exists() && fastM4a.length() < copied.length()) {
+                if (fastM4a != null && fastM4a.exists() && fastM4a.length() < (copied.length() * 0.85).toLong()) {
                     copied.delete()
                     uploadFile = fastM4a
                     tempCopiedUpload = fastM4a
@@ -671,12 +685,14 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
+        val tUploadStart = System.currentTimeMillis()
         val remoteJobId = try {
             CloudSeparatorClient.submitJob(cfg, uploadFile, uploadFilename, onProgress)
         } finally {
             // Reclaim temp upload immediately after upload finishes or fails!
             tempCopiedUpload?.delete()
         }
+        val uploadMs = (System.currentTimeMillis() - tUploadStart).coerceAtLeast(0L)
 
         val active = ActiveCloudJob(
             jobId = remoteJobId,
@@ -694,14 +710,17 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         )
         activeJobStore.save(active)
 
-        return finalizeCloudJob(active, cfg, onProgress).also {
+        return finalizeCloudJob(active, cfg, uploadMs = uploadMs, onProgress = onProgress).also {
             activeJobStore.clear()
         }
     }
 
+    private var lastTimingSummary: String? = null
+
     private suspend fun finalizeCloudJob(
         active: ActiveCloudJob,
         cfg: CloudConfig,
+        uploadMs: Long = 0L,
         onProgress: (CloudProgressUpdate) -> Unit
     ): Pair<StudioProject, Long> {
         val workDir = File(active.workDirPath).apply { mkdirs() }
@@ -714,10 +733,11 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             apiToken = cfg.apiToken,
             jobId = active.jobId,
             workDir = workDir,
-            startedAtMs = active.startedAtMs,
+            startedAtMs = System.currentTimeMillis(),
             onProgress = onProgress
         )
 
+        val tDecodeStart = System.currentTimeMillis()
         onProgress(CloudProgressUpdate(0.92f, 3, "تجهيز المسارات للتشغيل…"))
         var vocMp3: File? = null
         var instMp3: File? = null
@@ -805,7 +825,17 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         if (!origWav.exists()) {
             scheduleBackgroundOriginalPrep(project, vocWav, origWav)
         }
-        return project to res.elapsedMs
+        val decodeMs = (System.currentTimeMillis() - tDecodeStart).coerceAtLeast(0L)
+        val totalMs = (System.currentTimeMillis() - active.startedAtMs).coerceAtLeast(1L)
+        val gpuSec = res.serverGpuSeconds?.toInt() ?: (res.gpuWaitMs / 1000L).toInt()
+        lastTimingSummary = buildString {
+            append("تم في ${totalMs / 1000}ث")
+            if (uploadMs > 0L) append(" • رفع ${uploadMs / 1000}ث")
+            append(" • GPU ${gpuSec}ث")
+            append(" • تحميل ${res.downloadMs / 1000}ث")
+            append(" • فك ${decodeMs / 1000}ث")
+        }
+        return project to totalMs
     }
 
     private fun scheduleBackgroundOriginalPrep(project: StudioProject, vocWav: File, origWav: File) {

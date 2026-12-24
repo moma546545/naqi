@@ -43,11 +43,11 @@ enum class CloudQuality(val id: String, val label: String) {
 }
 
 enum class CloudOutputFormat(val id: String, val label: String, val hint: String) {
-    MP3("mp3", "MP3", "خفيف ومتوافق"),
-    FLAC("flac", "FLAC", "بدون أي فقدان"),
-    M4A("m4a", "M4A", "AAC نقي"),
-    OGG("ogg", "OPUS", "أصغر حجم"),
-    WAV("wav", "WAV", "خام 24-bit");
+    MP3("mp3", "MP3", "سريع ومتوافق"),
+    OGG("ogg", "OPUS", "الأسرع تحميلاً"),
+    M4A("m4a", "M4A", "AAC نقي وسريع"),
+    FLAC("flac", "FLAC", "ضخم • تحميل أبطأ"),
+    WAV("wav", "WAV", "الأضخم • خام 24-bit");
 
     companion object {
         fun fromId(id: String): CloudOutputFormat = entries.firstOrNull { it.id == id } ?: MP3
@@ -82,9 +82,9 @@ data class CloudConfig(
         private val qrJson = Json { ignoreUnknownKeys = true }
 
         val supportedModels: List<CloudModelOption> = listOf(
-            CloudModelOption("mdx23c_instvoc_hq", "MDX23C HQ", "الأسرع بجودة ممتازة"),
-            CloudModelOption("mel_band_roformer", "Mel-RoFormer", "أنقى صوت وتفاصيل"),
-            CloudModelOption("bs_roformer_317", "BS-RoFormer", "أعلى SDR للميكسات"),
+            CloudModelOption("mdx23c_instvoc_hq", "MDX23C HQ", "الأسرع ~20ث"),
+            CloudModelOption("mel_band_roformer", "Mel-RoFormer", "نقاء عالٍ ~50ث"),
+            CloudModelOption("bs_roformer_317", "BS-RoFormer", "أعلى SDR ~70ث"),
             CloudModelOption("karaoke_becruily", "Karaoke Pro", "عزل المطرب عن الكورال"),
             CloudModelOption("inst_hq_5", "Inst_HQ_5", "سريع للكاريوكي")
         )
