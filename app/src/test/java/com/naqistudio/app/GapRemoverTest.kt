@@ -235,4 +235,133 @@ class GapRemoverTest {
             cache.delete()
         }
     }
+
+    @Test
+    fun wav24BitSupportsPeakGapDetectionAndRender() {
+        val wav24 = File.createTempFile("naqi_24_", ".wav")
+        val out16 = File.createTempFile("naqi_24_out_", ".wav")
+        try {
+            val sr = 8000
+            val samples = FloatArray(sr * 2 * 2) { idx ->
+                val frame = idx / 2
+                if (frame in (sr / 2) until (sr * 3 / 2)) 0f else 0.5f
+            }
+            com.naqistudio.app.core.audio.WavWriter(
+                wav24, sr, 2, com.naqistudio.app.core.audio.WavWriter.Format.PCM_24
+            ).use { it.writeSamples(samples) }
+
+            val peak = AudioGainUtils.measureWavPeak(wav24)
+            assertEquals(0.5f, peak, 0.02f)
+
+            val segs = GapRemoverEngine.analyzeVocalsWav(
+                wav24, GapDetectorConfig(minGapMs = 500L, preserveBreaths = false, useDualStemRatio = false), frameMs = 50
+            )
+            assertTrue("Expected a detected cut in 24-bit WAV", segs.any { it.action == SegmentAction.CUT })
+
+            GapRemoverEngine.renderWavWithSegments(
+                wav24, out16, listOf(KeepSegment(0L, 2000L, SegmentAction.KEEP)), crossfadeMs = 10L
+            )
+            val outHdr = AudioGainUtils.readWavHeader(out16)
+            assertEquals((sr * 2).toLong(), outHdr.totalFrames)
+        } finally {
+            wav24.delete()
+            out16.delete()
+        }
+    }
+
+    @Test
+    fun mixerStateRoutesExtraStemSoloMuteCorrectly() {
+        val st = com.naqistudio.app.core.audio.MixerState(
+            vocalsGain = 1.0f,
+            stemGains = mapOf("drums" to 0.8f, "bass" to 1.2f, "other" to 0.5f),
+            stemMuted = setOf("other"),
+            stemSolo = setOf("drums")
+        )
+        assertTrue(st.usesExtraStemMix(hasExtraStems = true))
+        assertEquals(0f, st.effectiveVocalsGain(), 1e-6f)
+        assertEquals(0.8f, st.effectiveStemGain("drums"), 1e-6f)
+        assertEquals(0f, st.effectiveStemGain("bass"), 1e-6f)
+        assertEquals(0f, st.effectiveStemGain("other"), 1e-6f)
+    }
+
+    @Test
+    fun multiStemSynchronizedMixProducesExactDuration() {
+        val s1 = File.createTempFile("naqi_ms1_", ".wav")
+        val s2 = File.createTempFile("naqi_ms2_", ".wav")
+        val s3 = File.createTempFile("naqi_ms3_", ".wav")
+        val out = File.createTempFile("naqi_ms_out_", ".wav")
+        try {
+            val sr = 8000
+            val tone = FloatArray(sr * 3 * 2) { 0.2f }
+            listOf(s1, s2, s3).forEach { f ->
+                com.naqistudio.app.core.audio.WavWriter(f, sr, 2).use { it.writeSamples(tone) }
+            }
+            val segs = listOf(
+                KeepSegment(0L, 1000L, SegmentAction.KEEP),
+                KeepSegment(1000L, 2000L, SegmentAction.CUT),
+                KeepSegment(2000L, 3000L, SegmentAction.KEEP)
+            )
+            GapRemoverEngine.renderSynchronizedMultiStemMix(
+                stems = listOf(s1 to 1.0f, s2 to 0.5f, s3 to 0.7f),
+                outputMixWav = out,
+                segments = segs,
+                crossfadeMs = 10L
+            )
+            assertEquals((sr * 2).toLong(), AudioGainUtils.readWavHeader(out).totalFrames)
+        } finally {
+            listOf(s1, s2, s3, out).forEach { it.delete() }
+        }
+    }
+
+    @Test
+    fun loudnessMeterAndThreeBandEqAndAutoDuckingWorkCleanly() {
+        val voc = File.createTempFile("naqi_dk_v_", ".wav")
+        val inst = File.createTempFile("naqi_dk_i_", ".wav")
+        val out = File.createTempFile("naqi_dk_o_", ".wav")
+        try {
+            val sr = 16000
+            val frames = sr * 2
+            val vSamples = FloatArray(frames * 2) { idx ->
+                val f = idx / 2
+                if (f < sr) (0.5 * kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * f / sr)).toFloat() else 0f
+            }
+            val iSamples = FloatArray(frames * 2) { idx ->
+                val f = idx / 2
+                (0.4 * kotlin.math.sin(2.0 * kotlin.math.PI * 220.0 * f / sr)).toFloat()
+            }
+            com.naqistudio.app.core.audio.WavWriter(voc, sr, 2).use { it.writeSamples(vSamples) }
+            com.naqistudio.app.core.audio.WavWriter(inst, sr, 2).use { it.writeSamples(iSamples) }
+
+            val (lufs, peak) = com.naqistudio.app.core.audio.LoudnessMeter.measureWavLufsAndPeak(inst)
+            assertTrue("Expected realistic LUFS in -30..0, got $lufs", lufs in -30f..0f)
+            assertTrue("Expected peak ~0.4, got $peak", peak in 0.35f..0.45f)
+
+            val flatEq = com.naqistudio.app.core.audio.ThreeBandEq(sr, 2, com.naqistudio.app.core.audio.EqSettings())
+            val copy = iSamples.copyOf()
+            flatEq.processInterleavedInPlace(copy)
+            assertEquals(iSamples[100], copy[100], 1e-6f)
+
+            val boostEq = com.naqistudio.app.core.audio.ThreeBandEq(sr, 2, com.naqistudio.app.core.audio.EqSettings(bassDb = 4f))
+            boostEq.processInterleavedInPlace(copy)
+            assertTrue(AudioGainUtils.measurePeak(copy) > AudioGainUtils.measurePeak(iSamples))
+
+            GapRemoverEngine.applyAutoDuckingWav(voc, inst, out, duckDb = -12f, thresholdDb = -30f)
+            assertEquals(frames.toLong(), AudioGainUtils.readWavHeader(out).totalFrames)
+            assertTrue(AudioGainUtils.measureWavPeak(out) <= 0.45f)
+        } finally {
+            listOf(voc, inst, out).forEach { it.delete() }
+        }
+    }
+
+    @Test
+    fun exportProfilesAndSemitoneConversionRoundTripCleanly() {
+        assertEquals(1.0f, com.naqistudio.app.core.audio.ExportProfile.semitonesToPitchRatio(0), 1e-5f)
+        assertEquals(2.0f, com.naqistudio.app.core.audio.ExportProfile.semitonesToPitchRatio(12), 1e-4f)
+        assertEquals(0.5f, com.naqistudio.app.core.audio.ExportProfile.semitonesToPitchRatio(-12), 1e-4f)
+        assertEquals(3, com.naqistudio.app.core.audio.ExportProfile.pitchRatioToSemitones(
+            com.naqistudio.app.core.audio.ExportProfile.semitonesToPitchRatio(3)
+        ))
+        assertEquals("mix_ogg_96", com.naqistudio.app.core.audio.ExportProfile.WHATSAPP.formatId)
+        assertTrue(com.naqistudio.app.core.audio.ExportProfile.KARAOKE.muteVocalsForKaraoke)
+    }
 }

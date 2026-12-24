@@ -1,23 +1,32 @@
-# مصفوفة قياس الأداء على الأجهزة الحقيقية (Benchmarks)
+# Naqi Studio — Real-Device & Cloud GPU Benchmarks
 
-> **قاعدة:** لا نحدد قدرة الجهاز على تشغيل موديل اعتماداً على **RAM وحدها**. يتم تسجيل القياسات الفعلية لكل جهاز وموديل وإصدار دقة (`FP32`/`FP16`) ومزود تشغيل (`CPU`/`XNNPACK`/`NNAPI`).
+This table records verified measurements (never estimates) to guide model defaults and performance tuning.
 
-## الجهاز الأساسي للاختبار
-- **إصدار أندرويد:** Android 16 (API 36)
-- **المعالج (SoC):** MediaTek *(يُحدّث باسم الشريحة الدقيق لاحقاً)*
-- **الذاكرة (RAM):** 8 GB
-- **معمارية الـ ABI:** `arm64-v8a`
+## Cloud GPU Separation (`Kaggle Tesla T4` — verified from user logs)
 
-## جدول القياسات
+Test track: 211.78 s (`3m 31s`), 24-bit stereo FLAC (`~40 MB`).
+Environment: `audio-separator 0.49.1`, `PyTorch 2.11.0+cu130`, `ONNX Runtime GPU 1.32.0`, `FFmpeg 6.1.1`.
 
-| الجهاز | الموديل | الدقة | Execution Provider | حجم الـ Chunk | وقت فصل دقيقة صوت (ث/د) | ذروة RAM (MB) | حرارة الجهاز (°C) | البطارية المستهلكة (%) | ملاحظات الاستماع (رجالي / نسائي / موسيقى عالية) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| MediaTek / 8GB / A16 | `UVR-MDX-NET-Voc_FT` | FP32 | XNNPACK | — | — | — | — | — | *يُملأ في Phase 2* |
-| MediaTek / 8GB / A16 | `UVR-MDX-NET-Voc_FT` | FP16 | XNNPACK | — | — | — | — | — | *يُملأ في Phase 2* |
-| MediaTek / 8GB / A16 | `UVR-MDX-NET-Voc_FT` | FP16 | NNAPI | — | — | — | — | — | *يُملأ في Phase 2 (مقارنة على MediaTek)* |
-| MediaTek / 8GB / A16 | `UVR-MDX-NET-Inst_HQ_5` | FP32 | XNNPACK | — | — | — | — | — | *يُملأ في Phase 2 (nFFT=5120 أخف)* |
-| MediaTek / 8GB / A16 | `Kim_Vocal_2` | FP32 | XNNPACK | — | — | — | — | — | *يُملأ في Phase 2* |
+| Model | Load Time | Inference Time | Old Total (with slow `pydub`) | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| `MDX23C-8KFFT-InstVoc_HQ.ckpt` | 22.1 s (cold) | **16 s** (`37/37 @ 2.18 it/s`) | 30.9 s | Daily turbo driver; pre-warmed on startup in Turbo v3 |
+| `model_bs_roformer_ep_317_sdr_12.9755.ckpt` | 3.7 s (cached) | **68 s** (`52/52 @ 1.32 s/it`) | 81.3 s | Highest raw SDR; down from 5m20s before CUDA fix |
+| `vocals_mel_band_roformer.ckpt` | _TBD_ | _TBD_ | _TBD_ | Added in Turbo v2/v3 — benchmark after next run |
+| `mel_band_roformer_karaoke_becruily.ckpt` | _TBD_ | _TBD_ | _TBD_ | Karaoke Pro — benchmark after next run |
+| `Ensemble (BS + Mel on T4 x2)` | _TBD_ | _TBD_ | _TBD_ | Runs both GPUs in parallel — verify A/B vs single model |
 
-## قياس حجم الـ APK الفعلي (Phase 1)
-- **حجم `app-arm64-v8a-debug.apk`:** *(يُملأ من مخرجات أول Build على GitHub Actions)*
-- **حجم `app-armeabi-v7a-debug.apk`:** *(إن فُعِّل)*
+> **Turbo v2/v3 Speedups (to re-measure on Kaggle):**
+> - `use_soundfile=True` + internal `WAV` + parallel `ffmpeg` cuts saving step from `~12 s` to `~1.5 s`.
+> - Smart `AAC 256k` upload compression cuts `41 MB` FLAC/WAV uploads to `~5.5 MB` (`~7x` faster).
+> - `batch_size=4` (`fast`/`balanced`) and `batch_size=2` (`quality`) keep T4 Tensor Cores utilized with `4 → 2 → 1` OOM fallback.
+
+## Target Android Device Matrix (fill after installing Release APK)
+
+| Device / SoC | Android / RAM | Release APK Size | Local Export 3m WAV24 / M4A192 / OPUS128 | Peak Temp / Battery |
+| :--- | :---: | :---: | :---: | :---: |
+| User Test Phone (MediaTek) | Android 16 / 8 GB | _TBD (CI Release)_ | _TBD_ | _TBD_ |
+
+## GitHub Actions CI Baseline
+
+- Earlier `Debug` APK (with all resources, unshrunk): `60.37 MB` (`testDebugUnitTest` + `assembleDebug` ✅).
+- `Release` APK (`R8` + `shrinkResources`): measure from `Build Android APK (Naqi Studio)` summary after uploading `D:\NaqiStudio_Upload`.

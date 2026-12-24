@@ -26,8 +26,11 @@ class CloudConfigTest {
     fun includesMdx23cAndBsRoformer() {
         val ids = CloudConfig.supportedModels.map { it.id }
         assertTrue(ids.contains("mdx23c_instvoc_hq"))
+        assertTrue(ids.contains("mel_band_roformer"))
         assertTrue(ids.contains("bs_roformer_317"))
+        assertTrue(ids.contains("karaoke_becruily"))
         assertTrue(ids.contains("inst_hq_5"))
+        assertEquals(CloudPreset.ENSEMBLE, CloudPreset.fromId("ensemble"))
     }
 
     @Test

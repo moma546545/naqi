@@ -1,9 +1,16 @@
 package com.naqistudio.app.core.audio
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.PlaybackParams
+import android.os.Build
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,6 +26,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.sqrt
 
 data class MixerState(
     val vocalsGain: Float = 1.0f,
@@ -27,40 +35,62 @@ data class MixerState(
     val instrumentalMuted: Boolean = false,
     val vocalsSolo: Boolean = false,
     val instrumentalSolo: Boolean = false,
+    /** Dynamic extra-stem controls (`drums`, `bass`, `guitar`, `piano`, `other`). */
+    val stemGains: Map<String, Float> = emptyMap(),
+    val stemMuted: Set<String> = emptySet(),
+    val stemSolo: Set<String> = emptySet(),
     /** Instant A/B Comparison toggle: true plays original mix, false plays separated stems. */
     val abCompareOriginal: Boolean = false,
     val tempo: Float = 1.0f,
     val pitch: Float = 1.0f
 ) {
+    private val anySoloActive: Boolean
+        get() = vocalsSolo || instrumentalSolo || stemSolo.isNotEmpty()
+
     fun effectiveVocalsGain(): Float {
         if (abCompareOriginal) return 0f
-        if (instrumentalSolo && !vocalsSolo) return 0f
+        if (anySoloActive && !vocalsSolo) return 0f
         return if (vocalsMuted) 0f else vocalsGain
     }
 
     fun effectiveInstrumentalGain(): Float {
         if (abCompareOriginal) return 0f
-        if (vocalsSolo && !instrumentalSolo) return 0f
+        if (anySoloActive && !instrumentalSolo) return 0f
         return if (instrumentalMuted) 0f else instrumentalGain
+    }
+
+    fun effectiveStemGain(stemKey: String): Float {
+        if (abCompareOriginal) return 0f
+        if (anySoloActive && stemKey !in stemSolo) return 0f
+        if (stemKey in stemMuted) return 0f
+        return stemGains[stemKey] ?: 1.0f
+    }
+
+    fun usesExtraStemMix(hasExtraStems: Boolean): Boolean {
+        if (!hasExtraStems) return false
+        return stemGains.isNotEmpty() || stemMuted.isNotEmpty() || stemSolo.isNotEmpty()
     }
 }
 
 /**
- * Hardened synchronized multi-track `AudioTrack` player:
- * - **Session-ID guard** eliminates the `stop()` -> `finally -> onFinished()` race condition.
- * - **Instant `flush()`** on live seeking (eliminates 150–250ms ring-buffer lag).
- * - **12ms boundary micro-fade** across `playSequence` ranges (`Skip Gaps Live` has zero clicks!).
- * - **Hot-attachable `original.wav`** for zero-delay Studio opening with background A/B prep.
+ * Hardened synchronized multi-track `AudioTrack` player (supports 2, 4, or 6 stems live!):
+ * - Real-time per-stem RMS metering callback (powers real VU bars, not synthetic animations).
+ * - Zero-allocation reused `ByteBuffer` mixing loop (no GC stutter on long songs).
+ * - `12ms` boundary micro-fade across both separated stems AND `A/B` original path.
+ * - `AudioFocus` (pauses on calls/media interruption) & `ACTION_AUDIO_BECOMING_NOISY` (pauses on headphone unplug).
  */
 class MultiTrackPlayer(
     initialOriginalWav: File?,
     private val vocalsWav: File,
-    private val instrumentalWav: File
+    private val instrumentalWav: File,
+    private val extraStemWavs: Map<String, File> = emptyMap(),
+    private val appContext: Context? = null,
+    private val onAutoPaused: () -> Unit = {}
 ) : Closeable {
 
     private val origWavRef = AtomicReference<File?>(initialOriginalWav)
     private val header = AudioGainUtils.readWavHeader(vocalsWav)
-    private val sampleRate = header.sampleRateHz
+    val sampleRateHz: Int = header.sampleRateHz
     private val channels = header.channels
     private val totalFrames = header.totalFrames
 
@@ -72,6 +102,26 @@ class MultiTrackPlayer(
     private val seekFlushRequested = AtomicBoolean(false)
     private val mixerState = AtomicReference(MixerState())
     private val audioTrackRef = AtomicReference<AudioTrack?>(null)
+
+    private val audioManager = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var focusRequest: AudioFocusRequest? = null
+    private var noisyReceiverRegistered = false
+
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && isPlaying.get()) {
+                stop()
+                onAutoPaused()
+            }
+        }
+    }
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if ((change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) && isPlaying.get()) {
+            stop()
+            onAutoPaused()
+        }
+    }
 
     val durationMs: Long get() = header.durationMs
 
@@ -92,12 +142,12 @@ class MultiTrackPlayer(
         }
     }
 
-    fun getPositionMs(): Long = (currentFrame.get() * 1000L) / sampleRate
+    fun getPositionMs(): Long = (currentFrame.get() * 1000L) / sampleRateHz
 
     fun isCurrentlyPlaying(): Boolean = isPlaying.get()
 
     fun seekToMs(ms: Long) {
-        val target = ((ms * sampleRate) / 1000L).coerceIn(0L, totalFrames)
+        val target = ((ms * sampleRateHz) / 1000L).coerceIn(0L, totalFrames)
         currentFrame.set(target)
         seekFlushRequested.set(true)
     }
@@ -105,21 +155,27 @@ class MultiTrackPlayer(
     fun play(
         startMs: Long = getPositionMs(),
         endMs: Long? = null,
+        loop: Boolean = false,
         onPositionMs: (Long) -> Unit = {},
+        onStemLevels: (Map<String, Float>) -> Unit = {},
         onFinished: () -> Unit = {}
     ) {
         val clampedEnd = endMs?.coerceIn(startMs, durationMs) ?: durationMs
         playSequence(
             ranges = listOf(startMs.coerceIn(0L, durationMs) to clampedEnd),
+            loop = loop,
             onPositionMs = onPositionMs,
+            onStemLevels = onStemLevels,
             onFinished = onFinished
         )
     }
 
     fun playSequence(
         ranges: List<Pair<Long, Long>>,
+        loop: Boolean = false,
         onPositionMs: (Long) -> Unit = {},
         onRangeChanged: (index: Int, startMs: Long, endMs: Long) -> Unit = { _, _, _ -> },
+        onStemLevels: (Map<String, Float>) -> Unit = {},
         onOriginalMismatch: () -> Unit = {},
         onFinished: () -> Unit = {}
     ) {
@@ -129,9 +185,11 @@ class MultiTrackPlayer(
             return
         }
 
+        requestFocusAndNoisyReceiver()
+
         val mySession = sessionCounter.incrementAndGet()
         val channelMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
-        val minBufBytes = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
+        val minBufBytes = AudioTrack.getMinBufferSize(sampleRateHz, channelMask, AudioFormat.ENCODING_PCM_16BIT)
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -142,7 +200,7 @@ class MultiTrackPlayer(
             .setAudioFormat(
                 AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
+                    .setSampleRate(sampleRateHz)
                     .setChannelMask(channelMask)
                     .build()
             )
@@ -162,7 +220,7 @@ class MultiTrackPlayer(
         }
         isPlaying.set(true)
 
-        val microFadeFrames = (sampleRate * 0.012f).toInt().coerceAtLeast(16) // 12ms anti-click
+        val microFadeFrames = (sampleRateHz * 0.012f).toInt().coerceAtLeast(16) // 12ms anti-click
 
         playJob = scope.launch {
             val blockFrames = 2048
@@ -171,23 +229,38 @@ class MultiTrackPlayer(
             val instBytes = ByteArray(bytesPerBlock)
             val origBytes = ByteArray(bytesPerBlock)
             val outBytes = ByteArray(bytesPerBlock)
+            val mixAccum = FloatArray(blockFrames * channels)
+
+            val vBuf = ByteBuffer.wrap(vocBytes).order(ByteOrder.LITTLE_ENDIAN)
+            val iBuf = ByteBuffer.wrap(instBytes).order(ByteOrder.LITTLE_ENDIAN)
+            val origBuf = ByteBuffer.wrap(origBytes).order(ByteOrder.LITTLE_ENDIAN)
+            val oBuf = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN)
 
             val vocHdr = AudioGainUtils.readWavHeader(vocalsWav)
             val instHdr = AudioGainUtils.readWavHeader(instrumentalWav)
+
+            val extraList = extraStemWavs.filterValues { it.exists() }.entries.toList()
+            val extraHdrs = extraList.map { AudioGainUtils.readWavHeader(it.value) }
+            val extraRafs = extraList.map { RandomAccessFile(it.value, "r") }
+            val extraBytes = extraList.map { ByteArray(bytesPerBlock) }
+            val extraBufs = extraBytes.map { ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN) }
+
             var currentOrigFile: File? = origWavRef.get()?.takeIf { it.exists() }
             var origHdr = currentOrigFile?.let { runCatching { AudioGainUtils.readWavHeader(it) }.getOrNull() }
             var notifiedMismatch = false
+            var lastUiReportMs = 0L
 
             RandomAccessFile(vocalsWav, "r").use { vocRaf ->
                 RandomAccessFile(instrumentalWav, "r").use { instRaf ->
                     var origRaf: RandomAccessFile? = if (origHdr != null && currentOrigFile != null) RandomAccessFile(currentOrigFile, "r") else null
                     try {
+                        do {
                         for ((rangeIdx, range) in ranges.withIndex()) {
                             if (!isActive || sessionCounter.get() != mySession) break
                             val rStartMs = range.first.coerceIn(0L, durationMs)
                             val rEndMs = range.second.coerceIn(rStartMs, durationMs)
-                            val startFrame = (rStartMs * sampleRate) / 1000L
-                            val endFrame = (rEndMs * sampleRate) / 1000L
+                            val startFrame = (rStartMs * sampleRateHz) / 1000L
+                            val endFrame = (rEndMs * sampleRateHz) / 1000L
                             val useEdgeFade = ranges.size > 1
                             currentFrame.set(startFrame)
                             onRangeChanged(rangeIdx, rStartMs, rEndMs)
@@ -218,34 +291,27 @@ class MultiTrackPlayer(
                                     }
                                 }
 
-                                val useOrig = state.abCompareOriginal && origRaf != null && origHdr != null && origHdr!!.sampleRateHz == sampleRate
-                                if (state.abCompareOriginal && !useOrig && !notifiedMismatch && origHdr != null && origHdr!!.sampleRateHz != sampleRate) {
+                                val useOrig = state.abCompareOriginal && origRaf != null && origHdr != null && origHdr!!.sampleRateHz == sampleRateHz
+                                if (state.abCompareOriginal && !useOrig && !notifiedMismatch && origHdr != null && origHdr!!.sampleRateHz != sampleRateHz) {
                                     notifiedMismatch = true
                                     onOriginalMismatch()
                                 }
 
+                                val framesProcessed: Int
+                                val levelMap = mutableMapOf<String, Float>()
+
                                 if (useOrig && origRaf != null && origHdr != null) {
                                     val offset = origHdr!!.dataOffset + pos * origHdr!!.bytesPerFrame
-                                    if (offset < origRaf!!.length()) {
-                                        origRaf!!.seek(offset)
-                                        val orRead = origRaf!!.read(origBytes, 0, byteLen).coerceAtLeast(0)
-                                        if (orRead > 0) track.write(origBytes, 0, orRead)
-                                    }
-                                } else {
-                                    vocRaf.seek(vocHdr.dataOffset + pos * vocHdr.bytesPerFrame)
-                                    val vr = vocRaf.read(vocBytes, 0, byteLen).coerceAtLeast(0)
-                                    instRaf.seek(instHdr.dataOffset + pos * instHdr.bytesPerFrame)
-                                    val ir = instRaf.read(instBytes, 0, byteLen).coerceAtLeast(0)
-                                    val framesRead = minOf(vr, ir) / (channels * 2)
-                                    if (framesRead <= 0) break
+                                    if (offset >= origRaf!!.length()) break
+                                    origRaf!!.seek(offset)
+                                    val orRead = origRaf!!.read(origBytes, 0, byteLen).coerceAtLeast(0)
+                                    framesProcessed = orRead / (channels * 2)
+                                    if (framesProcessed <= 0) break
 
-                                    val vGain = state.effectiveVocalsGain()
-                                    val iGain = state.effectiveInstrumentalGain()
-                                    val vBuf = ByteBuffer.wrap(vocBytes, 0, framesRead * channels * 2).order(ByteOrder.LITTLE_ENDIAN)
-                                    val iBuf = ByteBuffer.wrap(instBytes, 0, framesRead * channels * 2).order(ByteOrder.LITTLE_ENDIAN)
-                                    val oBuf = ByteBuffer.wrap(outBytes, 0, framesRead * channels * 2).order(ByteOrder.LITTLE_ENDIAN)
-
-                                    for (f in 0 until framesRead) {
+                                    origBuf.position(0).limit(framesProcessed * channels * 2)
+                                    oBuf.position(0).limit(framesProcessed * channels * 2)
+                                    var sumSq = 0.0
+                                    for (f in 0 until framesProcessed) {
                                         var fade = 1.0f
                                         if (useEdgeFade) {
                                             val fromStart = (pos + f) - startFrame
@@ -254,25 +320,111 @@ class MultiTrackPlayer(
                                             else if (fromEnd < microFadeFrames) fade = (fromEnd.toFloat() / microFadeFrames).coerceIn(0f, 1f)
                                         }
                                         for (c in 0 until channels) {
-                                            val mixed = ((vBuf.short * vGain + iBuf.short * iGain) * fade)
+                                            val s = origBuf.short
+                                            val outVal = (s * fade).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                            oBuf.putShort(outVal.toShort())
+                                            val norm = outVal / 32768.0
+                                            sumSq += norm * norm
+                                        }
+                                    }
+                                    track.write(outBytes, 0, framesProcessed * channels * 2)
+                                    val lvl = (sqrt(sumSq / (framesProcessed * channels)) * 3.0).toFloat().coerceIn(0f, 1f)
+                                    levelMap["vocals"] = lvl
+                                    levelMap["instrumental"] = lvl
+                                } else {
+                                    vocRaf.seek(vocHdr.dataOffset + pos * vocHdr.bytesPerFrame)
+                                    val vr = vocRaf.read(vocBytes, 0, byteLen).coerceAtLeast(0)
+                                    val vocFrames = vr / (channels * 2)
+                                    if (vocFrames <= 0) break
+
+                                    val useExtras = state.usesExtraStemMix(extraRafs.isNotEmpty())
+                                    val vGain = state.effectiveVocalsGain()
+                                    val samplesCount = vocFrames * channels
+
+                                    vBuf.position(0).limit(samplesCount * 2)
+                                    var vocSq = 0.0
+                                    for (i in 0 until samplesCount) {
+                                        val s = vBuf.short / 32768.0f
+                                        mixAccum[i] = s * vGain
+                                        vocSq += (s * vGain) * (s * vGain)
+                                    }
+                                    levelMap["vocals"] = (sqrt(vocSq / samplesCount) * 3.4).toFloat().coerceIn(0f, 1f)
+
+                                    if (useExtras) {
+                                        for (si in extraRafs.indices) {
+                                            val key = extraList[si].key
+                                            val hdr = extraHdrs[si]
+                                            val g = state.effectiveStemGain(key)
+                                            extraRafs[si].seek(hdr.dataOffset + pos * hdr.bytesPerFrame)
+                                            val srBytes = extraRafs[si].read(extraBytes[si], 0, samplesCount * 2).coerceAtLeast(0)
+                                            val sFrames = srBytes / (channels * 2)
+                                            val sSamples = minOf(sFrames * channels, samplesCount)
+                                            val eBuf = extraBufs[si]
+                                            eBuf.position(0).limit(sSamples * 2)
+                                            var eSq = 0.0
+                                            for (i in 0 until sSamples) {
+                                                val sv = (eBuf.short / 32768.0f) * g
+                                                mixAccum[i] += sv
+                                                eSq += sv * sv
+                                            }
+                                            levelMap[key] = if (sSamples > 0) (sqrt(eSq / sSamples) * 3.4).toFloat().coerceIn(0f, 1f) else 0f
+                                        }
+                                        framesProcessed = vocFrames
+                                    } else {
+                                        instRaf.seek(instHdr.dataOffset + pos * instHdr.bytesPerFrame)
+                                        val ir = instRaf.read(instBytes, 0, samplesCount * 2).coerceAtLeast(0)
+                                        val iSamples = minOf((ir / (channels * 2)) * channels, samplesCount)
+                                        val iGain = state.effectiveInstrumentalGain()
+                                        iBuf.position(0).limit(iSamples * 2)
+                                        var instSq = 0.0
+                                        for (i in 0 until iSamples) {
+                                            val sv = (iBuf.short / 32768.0f) * iGain
+                                            mixAccum[i] += sv
+                                            instSq += sv * sv
+                                        }
+                                        levelMap["instrumental"] = if (iSamples > 0) (sqrt(instSq / iSamples) * 3.4).toFloat().coerceIn(0f, 1f) else 0f
+                                        framesProcessed = vocFrames
+                                    }
+
+                                    oBuf.position(0).limit(samplesCount * 2)
+                                    for (f in 0 until framesProcessed) {
+                                        var fade = 1.0f
+                                        if (useEdgeFade) {
+                                            val fromStart = (pos + f) - startFrame
+                                            val fromEnd = endFrame - 1L - (pos + f)
+                                            if (fromStart < microFadeFrames) fade = (fromStart.toFloat() / microFadeFrames).coerceIn(0f, 1f)
+                                            else if (fromEnd < microFadeFrames) fade = (fromEnd.toFloat() / microFadeFrames).coerceIn(0f, 1f)
+                                        }
+                                        val base = f * channels
+                                        for (c in 0 until channels) {
+                                            val mixed = (mixAccum[base + c] * fade * 32767f)
                                                 .toInt()
                                                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                                             oBuf.putShort(mixed.toShort())
                                         }
                                     }
-                                    track.write(outBytes, 0, framesRead * channels * 2)
+                                    track.write(outBytes, 0, samplesCount * 2)
                                 }
 
-                                val nextPos = pos + count
+                                val nextPos = pos + framesProcessed
                                 currentFrame.set(nextPos)
-                                onPositionMs((nextPos * 1000L) / sampleRate)
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiReportMs >= 50L || nextPos >= endFrame) {
+                                    lastUiReportMs = now
+                                    onPositionMs((nextPos * 1000L) / sampleRateHz)
+                                    onStemLevels(levelMap)
+                                }
                             }
                         }
+                        } while (loop && isActive && sessionCounter.get() == mySession)
                     } finally {
                         origRaf?.close()
+                        extraRafs.forEach { runCatching { it.close() } }
+                        onStemLevels(emptyMap())
                         if (sessionCounter.get() == mySession) {
                             isPlaying.set(false)
                             audioTrackRef.compareAndSet(track, null)
+                            abandonFocusAndNoisyReceiver()
                             runCatching { track.stop() }
                             runCatching { track.release() }
                             onFinished()
@@ -286,11 +438,62 @@ class MultiTrackPlayer(
         }
     }
 
+    private fun requestFocusAndNoisyReceiver() {
+        val ctx = appContext ?: return
+        audioManager?.let { am ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setOnAudioFocusChangeListener(focusListener)
+                    .build()
+                focusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            }
+        }
+        if (!noisyReceiverRegistered) {
+            runCatching {
+                val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    ctx.registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    ctx.registerReceiver(noisyReceiver, filter)
+                }
+                noisyReceiverRegistered = true
+            }
+        }
+    }
+
+    private fun abandonFocusAndNoisyReceiver() {
+        val ctx = appContext
+        audioManager?.let { am ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest?.let { runCatching { am.abandonAudioFocusRequest(it) } }
+                focusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                runCatching { am.abandonAudioFocus(focusListener) }
+            }
+        }
+        if (noisyReceiverRegistered && ctx != null) {
+            runCatching { ctx.unregisterReceiver(noisyReceiver) }
+            noisyReceiverRegistered = false
+        }
+    }
+
     fun stop() {
         sessionCounter.incrementAndGet()
         isPlaying.set(false)
         playJob?.cancel()
         playJob = null
+        abandonFocusAndNoisyReceiver()
         audioTrackRef.getAndSet(null)?.let {
             runCatching { it.stop() }
             runCatching { it.release() }

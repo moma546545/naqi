@@ -1,3 +1,10 @@
 <resources>
     <string name="app_name">Naqi Studio</string>
+    <string name="notif_channel_progress">Separation Progress</string>
+    <string name="notif_channel_done">Separation Complete</string>
+    <string name="notif_channel_media">Now Playing</string>
+    <string name="action_play">Play</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_cancel">Cancel</string>
 </resources>

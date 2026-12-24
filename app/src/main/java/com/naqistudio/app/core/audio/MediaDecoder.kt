@@ -181,6 +181,8 @@ object MediaDecoder {
         context: Context,
         uri: Uri,
         outputWavFile: File,
+        trimStartMs: Long = 0L,
+        trimEndMs: Long? = null,
         onProgress: (Float) -> Unit = {}
     ): DecodedWavInfo = withContext(Dispatchers.IO) {
         val extractor = MediaExtractor()
@@ -210,13 +212,19 @@ object MediaDecoder {
                 channels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             }
 
+            val startUs = (trimStartMs.coerceAtLeast(0L)) * 1000L
+            val endUs = trimEndMs?.takeIf { it > trimStartMs }?.times(1000L)
+            if (startUs > 0L) {
+                extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            }
+
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(inputFormat, null, null, 0)
             codec.start()
 
             var encoding = android.media.AudioFormat.ENCODING_PCM_16BIT
             var lastProgressMs = 0L
-            val spanUs = durationUs.coerceAtLeast(1L)
+            val spanUs = ((endUs ?: durationUs) - startUs).coerceAtLeast(1L)
             var rawScratch = ByteArray(16 * 1024)
             var outScratch = ByteArray(32 * 1024)
 
@@ -236,16 +244,16 @@ object MediaDecoder {
                             val inBuf = codec.getInputBuffer(inIdx) ?: continue
                             val sampleSize = extractor.readSampleData(inBuf, 0)
                             val ptsUs = extractor.sampleTime
-                            if (sampleSize < 0) {
+                            if (sampleSize < 0 || (endUs != null && ptsUs > endUs + 50_000L)) {
                                 codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 sawInputEos = true
                             } else {
                                 codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
                                 extractor.advance()
                                 val now = System.currentTimeMillis()
-                                if (ptsUs >= 0L && durationUs > 0L && now - lastProgressMs >= 150L) {
+                                if (ptsUs >= startUs && spanUs > 1L && now - lastProgressMs >= 150L) {
                                     lastProgressMs = now
-                                    onProgress((ptsUs.toFloat() / spanUs).coerceIn(0f, 1f))
+                                    onProgress(((ptsUs - startUs).toFloat() / spanUs).coerceIn(0f, 1f))
                                 }
                             }
                         }
@@ -270,7 +278,10 @@ object MediaDecoder {
                             }
                             outIdx >= 0 -> {
                                 val outBuf = codec.getOutputBuffer(outIdx)
-                                if (outBuf != null && bufferInfo.size > 0) {
+                                val ptsUs = bufferInfo.presentationTimeUs
+                                val withinStart = startUs == 0L || ptsUs >= startUs
+                                val withinEnd = endUs == null || ptsUs <= endUs
+                                if (outBuf != null && bufferInfo.size > 0 && withinStart && withinEnd) {
                                     outBuf.position(bufferInfo.offset)
                                     outBuf.limit(bufferInfo.offset + bufferInfo.size)
                                     val len = outBuf.remaining()

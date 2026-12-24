@@ -20,7 +20,16 @@ data class CloudSeparationResult(
     val vocalsFile: File,
     val instrumentalFile: File,
     val extraStemFiles: Map<String, File> = emptyMap(),
-    val elapsedMs: Long
+    val elapsedMs: Long,
+    val bpm: Int? = null,
+    val musicalKey: String? = null
+)
+
+data class CloudProgressUpdate(
+    val progress: Float,
+    val phaseIndex: Int, // 0 = prep/upload, 1 = gpu, 2 = download, 3 = local decode
+    val statusText: String,
+    val etaSeconds: Int? = null
 )
 
 /**
@@ -46,14 +55,22 @@ object CloudSeparatorClient {
                 setRequestProperty("Connection", "close")
             }
             try {
+                val t0 = System.currentTimeMillis()
                 val code = conn.responseCode
                 val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                     ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val rttMs = System.currentTimeMillis() - t0
                 if (code !in 200..299) {
                     error("السيرفر رجّع خطأ ($code): ${body.take(180)}")
                 }
-                val cuda = runCatching { JSONObject(body).optBoolean("cuda", false) }.getOrDefault(false)
-                return@withContext if (cuda) "متصل • GPU جاهز" else "متصل بنجاح"
+                val json = runCatching { JSONObject(body) }.getOrNull()
+                val cuda = json?.optBoolean("cuda", false) ?: false
+                val gpus = json?.optInt("gpus", if (cuda) 1 else 0) ?: 0
+                return@withContext when {
+                    gpus >= 2 -> "متصل • ${gpus}× GPU • ${rttMs}ms"
+                    cuda -> "متصل • GPU جاهز • ${rttMs}ms"
+                    else -> "متصل • ${rttMs}ms"
+                }
             } catch (e: IOException) {
                 lastError = e
                 if (attempt < 3) delay(1200L * attempt)
@@ -68,14 +85,14 @@ object CloudSeparatorClient {
         config: CloudConfig,
         audioFile: File,
         uploadFilename: String,
-        onStatus: (String) -> Unit = {}
+        onProgress: (CloudProgressUpdate) -> Unit = {}
     ): String = withContext(Dispatchers.IO) {
         val base = CloudConfig.normalizeServerUrl(config.serverUrl)
         val token = config.apiToken.trim()
         require(base.startsWith("https://") || base.startsWith("http://")) { "أدخل رابط السيرفر أولاً." }
         require(token.isNotBlank()) { "أدخل API Token أولاً." }
         require(audioFile.exists() && audioFile.length() > 0L) { "الملف الصوتي غير موجود." }
-        submitJobWithRetry(base, token, config, audioFile, uploadFilename, onStatus)
+        submitJobWithRetry(base, token, config, audioFile, uploadFilename, onProgress)
     }
 
     suspend fun cancelJob(serverUrl: String, apiToken: String, jobId: String): Boolean = withContext(Dispatchers.IO) {
@@ -104,12 +121,13 @@ object CloudSeparatorClient {
         jobId: String,
         workDir: File,
         startedAtMs: Long = System.currentTimeMillis(),
-        onStatus: (String) -> Unit = {}
+        onProgress: (CloudProgressUpdate) -> Unit = {}
     ): CloudSeparationResult = withContext(Dispatchers.IO) {
         val base = CloudConfig.normalizeServerUrl(serverUrl)
         val token = apiToken.trim()
         val maxWaitMs = 20 * 60 * 1000L
         var consecutiveNetErrors = 0
+        var lastGpuProgress = 0.28f
 
         while (System.currentTimeMillis() - startedAtMs < maxWaitMs) {
             val statusJson = try {
@@ -119,38 +137,54 @@ object CloudSeparatorClient {
             } catch (e: IOException) {
                 consecutiveNetErrors++
                 if (consecutiveNetErrors >= 6) throw e
-                onStatus("إعادة الاتصال (${consecutiveNetErrors}/6)…")
+                onProgress(CloudProgressUpdate(lastGpuProgress, 1, "إعادة الاتصال ($consecutiveNetErrors/6)…"))
                 delay(1500L * consecutiveNetErrors)
                 continue
             }
 
             val status = statusJson.optString("status")
             val elapsedS = statusJson.optDouble("elapsed_s", 0.0).toInt()
+            val serverPct = statusJson.optDouble("progress", -1.0)
+            val stepText = statusJson.optString("step_text", "")
+            val etaS = if (statusJson.isNull("eta_s")) null else statusJson.optInt("eta_s").takeIf { it >= 0 }
             val sizeMb = if (statusJson.isNull("size_mb")) null else statusJson.optDouble("size_mb")
+            val bpmVal = if (statusJson.isNull("bpm")) null else statusJson.optInt("bpm").takeIf { it > 0 }
+            val keyVal = if (statusJson.isNull("musical_key")) null else statusJson.optString("musical_key").takeIf { it.isNotBlank() }
+
+            val mappedGpu = if (serverPct >= 0.0) {
+                (0.26f + (serverPct.toFloat().coerceIn(0f, 100f) / 100f) * 0.52f).coerceIn(0.26f, 0.78f)
+            } else {
+                // Smooth fallback curve if talking to an older server without live `progress`.
+                (0.28f + (1f - kotlin.math.exp(-elapsedS / 45f)) * 0.46f).coerceIn(0.28f, 0.74f)
+            }
+            if (mappedGpu > lastGpuProgress) lastGpuProgress = mappedGpu
+            val stepSuffix = if (stepText.isNotBlank()) " • $stepText" else ""
 
             when (status) {
-                "queued" -> onStatus("في الطابور… (${elapsedS}s)")
-                "loading_model" -> onStatus("تحميل الموديل على GPU… (${elapsedS}s)")
-                "separating" -> onStatus("جاري الفصل على GPU… (${elapsedS}s)")
-                "retrying_low_vram" -> onStatus("ضبط الذاكرة التلقائي (batch=1)… (${elapsedS}s)")
-                "dereverb" -> onStatus("إزالة الصدى… (${elapsedS}s)")
-                "packing" -> onStatus("تجهيز المسارات… (${elapsedS}s)")
+                "queued" -> onProgress(CloudProgressUpdate(maxOf(lastGpuProgress, 0.25f), 1, "في الطابور…", etaS))
+                "loading_model" -> onProgress(CloudProgressUpdate(maxOf(lastGpuProgress, 0.27f), 1, "تحميل الموديل على GPU…", etaS))
+                "separating" -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, "فصل على GPU$stepSuffix", etaS))
+                "retrying_low_vram" -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, "ضبط ذاكرة GPU تلقائياً…", etaS))
+                "dereverb" -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, "إزالة الصدى$stepSuffix", etaS))
+                "packing" -> onProgress(CloudProgressUpdate(maxOf(lastGpuProgress, 0.77f), 1, "ضغط المسارات بسرعة…", etaS))
                 "done" -> {
-                    val label = sizeMb?.let { "جاري تنزيل المسارات (${"%.1f".format(it)} MB)…" } ?: "جاري تنزيل المسارات…"
-                    onStatus(label)
-                    val bundle = downloadWithRetry(base, token, jobId, workDir, onStatus)
+                    val label = sizeMb?.let { "تنزيل المسارات (${"%.1f".format(it)} MB)…" } ?: "تنزيل المسارات…"
+                    onProgress(CloudProgressUpdate(0.78f, 2, label, null))
+                    val bundle = downloadWithRetry(base, token, jobId, workDir, sizeMb, onProgress)
                     return@withContext CloudSeparationResult(
                         jobId = jobId,
                         vocalsFile = bundle.vocalsFile,
                         instrumentalFile = bundle.instrumentalFile,
                         extraStemFiles = bundle.extraStems,
-                        elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
+                        elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L),
+                        bpm = bpmVal,
+                        musicalKey = keyVal
                     )
                 }
                 "failed" -> error(statusJson.optString("error", "فشل الفصل على السيرفر."))
-                else -> onStatus("جاري المعالجة ($status)… (${elapsedS}s)")
+                else -> onProgress(CloudProgressUpdate(lastGpuProgress, 1, "معالجة ($status)…", etaS))
             }
-            delay(2000L)
+            delay(1000L)
         }
         error("انتهى وقت الانتظار على السيرفر.")
     }
@@ -161,16 +195,16 @@ object CloudSeparatorClient {
         config: CloudConfig,
         audioFile: File,
         uploadFilename: String,
-        onStatus: (String) -> Unit
+        onProgress: (CloudProgressUpdate) -> Unit
     ): String {
         var lastError: Throwable? = null
         for (attempt in 1..3) {
             try {
-                return submitJobFixedLength(base, token, config, audioFile, uploadFilename, onStatus)
+                return submitJobFixedLength(base, token, config, audioFile, uploadFilename, onProgress)
             } catch (e: IOException) {
                 lastError = e
                 if (attempt < 3) {
-                    onStatus("تقطّع الاتصال أثناء الرفع — إعادة المحاولة ($attempt/3)…")
+                    onProgress(CloudProgressUpdate(0.04f, 0, "تقطّع الرفع — إعادة المحاولة ($attempt/3)…"))
                     delay(1800L * attempt)
                 }
             }
@@ -184,7 +218,7 @@ object CloudSeparatorClient {
         config: CloudConfig,
         audioFile: File,
         uploadFilename: String,
-        onStatus: (String) -> Unit
+        onProgress: (CloudProgressUpdate) -> Unit
     ): String {
         val boundary = "----NaqiBoundary${UUID.randomUUID().toString().replace("-", "")}"
         val crlf = "\r\n"
@@ -209,7 +243,7 @@ object CloudSeparatorClient {
         val footerBytes = "$crlf--$boundary--$crlf".toByteArray(Charsets.UTF_8)
         val totalContentLength = headerBytes.size.toLong() + audioFile.length() + footerBytes.size.toLong()
 
-        onStatus("جاري رفع الملف…")
+        onProgress(CloudProgressUpdate(0.04f, 0, "جاري رفع الملف…"))
         val conn = (URL("$base/jobs").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -223,22 +257,35 @@ object CloudSeparatorClient {
         }
 
         try {
-            DataOutputStream(BufferedOutputStream(conn.outputStream, 64 * 1024)).use { out ->
+            val uploadStartMs = System.currentTimeMillis()
+            DataOutputStream(BufferedOutputStream(conn.outputStream, 128 * 1024)).use { out ->
                 out.write(headerBytes)
                 val totalBytes = audioFile.length().coerceAtLeast(1L)
                 var sentBytes = 0L
-                var lastPct = -1
+                var lastReportMs = 0L
                 FileInputStream(audioFile).use { fis ->
-                    val buf = ByteArray(64 * 1024)
+                    val buf = ByteArray(128 * 1024)
                     while (true) {
                         val read = fis.read(buf)
                         if (read <= 0) break
                         out.write(buf, 0, read)
                         sentBytes += read
-                        val pct = ((sentBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                        if (pct >= lastPct + 5 || pct == 100) {
-                            lastPct = pct
-                            onStatus("رفع الملف: $pct% (${"%.1f".format(sentBytes / 1048576.0)}/${"%.1f".format(totalBytes / 1048576.0)} MB)")
+                        val now = System.currentTimeMillis()
+                        if (now - lastReportMs >= 200L || sentBytes == totalBytes) {
+                            lastReportMs = now
+                            val frac = (sentBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
+                            val elapsedSec = ((now - uploadStartMs) / 1000.0).coerceAtLeast(0.25)
+                            val bytesPerSec = sentBytes / elapsedSec
+                            val etaS = if (bytesPerSec > 1024) ((totalBytes - sentBytes) / bytesPerSec).toInt() else null
+                            val pct = (frac * 100f).toInt()
+                            onProgress(
+                                CloudProgressUpdate(
+                                    progress = 0.04f + frac * 0.20f,
+                                    phaseIndex = 0,
+                                    statusText = "رفع الملف: $pct% (${"%.1f".format(sentBytes / 1048576.0)}/${"%.1f".format(totalBytes / 1048576.0)} MB)",
+                                    etaSeconds = etaS
+                                )
+                            )
                         }
                     }
                 }
@@ -246,6 +293,7 @@ object CloudSeparatorClient {
                 out.flush()
             }
 
+            onProgress(CloudProgressUpdate(0.24f, 0, "تأكيد المهمة على السيرفر…"))
             val code = conn.responseCode
             val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
@@ -258,6 +306,67 @@ object CloudSeparatorClient {
                 }
             }
             return JSONObject(body).getString("job_id")
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    suspend fun transcribeVocals(
+        serverUrl: String,
+        apiToken: String,
+        vocalsFile: File,
+        language: String = "auto"
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val base = CloudConfig.normalizeServerUrl(serverUrl)
+        val token = apiToken.trim()
+        require(base.startsWith("https://") || base.startsWith("http://")) { "أدخل رابط السيرفر أولاً." }
+        require(token.isNotBlank()) { "أدخل API Token أولاً." }
+        require(vocalsFile.exists() && vocalsFile.length() > 0L) { "ملف الصوت غير موجود." }
+
+        val boundary = "----NaqiSrt${UUID.randomUUID().toString().replace("-", "")}"
+        val crlf = "\r\n"
+        val headerBytes = buildString {
+            append("--$boundary$crlf")
+            append("Content-Disposition: form-data; name=\"language\"$crlf$crlf")
+            append("$language$crlf")
+            append("--$boundary$crlf")
+            append("Content-Disposition: form-data; name=\"file\"; filename=\"${vocalsFile.name}\"$crlf")
+            append("Content-Type: application/octet-stream$crlf$crlf")
+        }.toByteArray(Charsets.UTF_8)
+        val footerBytes = "$crlf--$boundary--$crlf".toByteArray(Charsets.UTF_8)
+        val totalLen = headerBytes.size.toLong() + vocalsFile.length() + footerBytes.size.toLong()
+
+        val conn = (URL("$base/transcribe").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            doInput = true
+            connectTimeout = 30_000
+            readTimeout = 240_000
+            setFixedLengthStreamingMode(totalLen)
+            setRequestProperty("Connection", "close")
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+        }
+        try {
+            DataOutputStream(BufferedOutputStream(conn.outputStream, 128 * 1024)).use { out ->
+                out.write(headerBytes)
+                FileInputStream(vocalsFile).use { fis ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        val r = fis.read(buf)
+                        if (r <= 0) break
+                        out.write(buf, 0, r)
+                    }
+                }
+                out.write(footerBytes)
+                out.flush()
+            }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (code !in 200..299) error("فشل تفريغ الكلمات ($code): ${body.take(180)}")
+            val json = JSONObject(body)
+            json.optString("language", language) to json.optString("srt", "")
         } finally {
             conn.disconnect()
         }
@@ -298,16 +407,17 @@ object CloudSeparatorClient {
         token: String,
         jobId: String,
         workDir: File,
-        onStatus: (String) -> Unit
+        expectedSizeMb: Double?,
+        onProgress: (CloudProgressUpdate) -> Unit
     ): DownloadedBundle {
         var lastError: Throwable? = null
         for (attempt in 1..3) {
             try {
-                return downloadAndExtract(base, token, jobId, workDir, onStatus)
+                return downloadAndExtract(base, token, jobId, workDir, expectedSizeMb, onProgress)
             } catch (e: IOException) {
                 lastError = e
                 if (attempt < 3) {
-                    onStatus("تقطّع التنزيل — إعادة المحاولة ($attempt/3)…")
+                    onProgress(CloudProgressUpdate(0.78f, 2, "تقطّع التنزيل — إعادة المحاولة ($attempt/3)…"))
                     delay(1800L * attempt)
                 }
             }
@@ -320,7 +430,8 @@ object CloudSeparatorClient {
         token: String,
         jobId: String,
         workDir: File,
-        onStatus: (String) -> Unit
+        expectedSizeMb: Double?,
+        onProgress: (CloudProgressUpdate) -> Unit
     ): DownloadedBundle {
         val conn = (URL("$base/jobs/$jobId/result").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
@@ -339,13 +450,20 @@ object CloudSeparatorClient {
                 error("فشل تنزيل النتيجة ($code): ${errBody.take(180)}")
             }
 
+            val totalExpected = conn.contentLengthLong.takeIf { it > 0L }
+                ?: expectedSizeMb?.let { (it * 1048576.0).toLong() }?.takeIf { it > 0L }
+                ?: 0L
+            val dlStartMs = System.currentTimeMillis()
+            var totalDownloaded = 0L
+            var lastReportMs = 0L
+
             workDir.mkdirs()
             var vocalsFile: File? = null
             var instFile: File? = null
             val extraStems = linkedMapOf<String, File>()
 
             ZipInputStream(conn.inputStream).use { zis ->
-                val buf = ByteArray(64 * 1024)
+                val buf = ByteArray(128 * 1024)
                 while (true) {
                     val entry = zis.nextEntry ?: break
                     val lower = entry.name.lowercase()
@@ -362,18 +480,25 @@ object CloudSeparatorClient {
                     }
                     if (stemKey != null) {
                         val target = File(workDir, "${stemKey}_dl.$ext")
-                        var dlBytes = 0L
-                        var lastReportMs = 0L
-                        BufferedOutputStream(FileOutputStream(target), 64 * 1024).use { fos ->
+                        BufferedOutputStream(FileOutputStream(target), 128 * 1024).use { fos ->
                             while (true) {
                                 val read = zis.read(buf)
                                 if (read <= 0) break
                                 fos.write(buf, 0, read)
-                                dlBytes += read
+                                totalDownloaded += read
                                 val now = System.currentTimeMillis()
-                                if (now - lastReportMs >= 400L) {
+                                if (now - lastReportMs >= 200L) {
                                     lastReportMs = now
-                                    onStatus("تنزيل $stemKey: ${"%.1f".format(dlBytes / 1048576.0)} MB…")
+                                    val frac = if (totalExpected > 0L) (totalDownloaded.toFloat() / totalExpected).coerceIn(0f, 1f) else 0.5f
+                                    val elapsedSec = ((now - dlStartMs) / 1000.0).coerceAtLeast(0.25)
+                                    val bps = totalDownloaded / elapsedSec
+                                    val etaS = if (totalExpected > totalDownloaded && bps > 1024) ((totalExpected - totalDownloaded) / bps).toInt() else null
+                                    val msg = if (totalExpected > 0L) {
+                                        "تنزيل المسارات: ${(frac * 100).toInt()}% (${"%.1f".format(totalDownloaded / 1048576.0)}/${"%.1f".format(totalExpected / 1048576.0)} MB)"
+                                    } else {
+                                        "تنزيل $stemKey: ${"%.1f".format(totalDownloaded / 1048576.0)} MB…"
+                                    }
+                                    onProgress(CloudProgressUpdate(0.78f + frac * 0.14f, 2, msg, etaS))
                                 }
                             }
                         }
@@ -382,12 +507,12 @@ object CloudSeparatorClient {
                             "instrumental" -> instFile = target
                             else -> extraStems[stemKey] = target
                         }
-                        onStatus("تم تنزيل $stemKey (${"%.1f".format(dlBytes / 1048576.0)} MB)")
                     }
                     zis.closeEntry()
                 }
             }
 
+            onProgress(CloudProgressUpdate(0.92f, 3, "اكتمل التنزيل — تجهيز المسارات…", null))
             val vOut = vocalsFile
             val iOut = instFile ?: extraStems["other"]
             check(vOut != null && iOut != null) { "الرد لا يحتوي على مسارات الصوت والموسيقى." }

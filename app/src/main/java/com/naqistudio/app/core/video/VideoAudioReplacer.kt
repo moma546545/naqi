@@ -71,14 +71,18 @@ object VideoAudioReplacer {
 
             var vidTime = videoExtractor.sampleTime
             var audTime = audioExtractor.sampleTime
+            val vidOffsetUs = if (vidTime > 0L) vidTime else 0L
+            val audOffsetUs = if (audTime > 0L) audTime else 0L
             var vidDone = vidTime < 0L
             var audDone = audTime < 0L
 
             while (!vidDone || !audDone) {
+                val relVid = if (vidDone) Long.MAX_VALUE else (vidTime - vidOffsetUs).coerceAtLeast(0L)
+                val relAud = if (audDone) Long.MAX_VALUE else (audTime - audOffsetUs).coerceAtLeast(0L)
                 val writeVideo = when {
                     vidDone -> false
                     audDone -> true
-                    else -> vidTime <= audTime
+                    else -> relVid <= relAud
                 }
                 if (writeVideo) {
                     vidBuf.clear()
@@ -88,7 +92,7 @@ object VideoAudioReplacer {
                     } else {
                         info.offset = 0
                         info.size = size
-                        info.presentationTimeUs = videoExtractor.sampleTime.coerceAtLeast(0L)
+                        info.presentationTimeUs = relVid
                         info.flags = videoExtractor.sampleFlags
                         muxer.writeSampleData(outVideoTrack, vidBuf, info)
                         videoExtractor.advance()
@@ -103,7 +107,7 @@ object VideoAudioReplacer {
                     } else {
                         info.offset = 0
                         info.size = size
-                        info.presentationTimeUs = audioExtractor.sampleTime.coerceAtLeast(0L)
+                        info.presentationTimeUs = relAud
                         info.flags = audioExtractor.sampleFlags
                         muxer.writeSampleData(outAudioTrack, audBuf, info)
                         audioExtractor.advance()

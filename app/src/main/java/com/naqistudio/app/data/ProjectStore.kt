@@ -25,6 +25,10 @@ data class StudioProject(
     val mp3InstPath: String? = null,
     val extraStemsMp3: Map<String, String> = emptyMap(),
     val wasTrimmedVideo: Boolean = false,
+    val remoteJobId: String? = null,
+    val musicalKey: String? = null,
+    val bpm: Int? = null,
+    val transcriptSrt: String? = null,
     val updatedAtEpochMs: Long = System.currentTimeMillis()
 ) {
     fun projectDir(): File? = File(vocalsWavPath).parentFile
@@ -83,7 +87,10 @@ class ProjectStore(private val projectsDir: File) {
     }
 
     fun rename(projectId: String, newTitle: String): StudioProject? {
-        val existing = listAll().firstOrNull { it.id == projectId } ?: return null
+        val target = fileFor(projectId)
+        if (!target.exists()) return null
+        val existing = runCatching { json.decodeFromString<StudioProject>(target.readText(Charsets.UTF_8)) }.getOrNull()
+            ?: return null
         val cleaned = newTitle.trim()
         if (cleaned.isEmpty()) return existing
         val updated = existing.copy(title = cleaned, updatedAtEpochMs = System.currentTimeMillis())

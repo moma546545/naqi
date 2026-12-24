@@ -306,18 +306,22 @@ object GapRemoverEngine {
     }
 
     /**
-     * Applies `-14 dBFS` RMS-proxy mastering normalization + `-0.5 dBFS` peak ceiling +
-     * smooth Fade In / Fade Out directly to a rendered PCM_16/FLOAT_32 WAV file.
+     * Applies true **ITU-R BS.1770 K-weighted LUFS** mastering normalization +
+     * optional **3-Band EQ** (`Bass / Mid / Air`) + soft-knee peak ceiling limiter +
+     * smooth Fade In / Fade Out directly to a rendered PCM_16, PCM_24, or FLOAT_32 WAV file.
      */
     fun applyMasteringToWavInPlace(
         wavFile: File,
         targetRmsDb: Float = -14f,
         fadeInMs: Long = 350L,
-        fadeOutMs: Long = 600L
+        fadeOutMs: Long = 600L,
+        eqSettings: com.naqistudio.app.core.audio.EqSettings = com.naqistudio.app.core.audio.EqSettings()
     ): File {
         val header = AudioGainUtils.readWavHeader(wavFile)
-        val (rmsDb, peak) = AudioGainUtils.measureWavRmsAndPeak(wavFile)
-        val gain = AudioGainUtils.computeRmsNormalizeGain(rmsDb, peak, targetRmsDb = targetRmsDb)
+        val (lufs, peak) = com.naqistudio.app.core.audio.LoudnessMeter.measureWavLufsAndPeak(wavFile)
+        val rawGain = com.naqistudio.app.core.audio.LoudnessMeter.computeLufsGain(lufs, targetLufs = targetRmsDb)
+        // Soft limiter handles peaks smoothly so we don't starve loudness by hard peak-capping.
+        val gain = if (peak > 1e-6f) minOf(rawGain, (1.45f / peak)).coerceAtLeast(0.05f) else rawGain
         val totalFrames = header.totalFrames
         if (totalFrames <= 0L) return wavFile
 
@@ -328,6 +332,7 @@ object GapRemoverEngine {
         }
         val sr = header.sampleRateHz
         val ch = header.channels
+        val eq = com.naqistudio.app.core.audio.ThreeBandEq(sr, ch, eqSettings)
         val fadeInFrames = ((fadeInMs.coerceAtLeast(0L) * sr) / 1000L).coerceAtMost(totalFrames / 2)
         val fadeOutFrames = ((fadeOutMs.coerceAtLeast(0L) * sr) / 1000L).coerceAtMost(totalFrames / 2)
         val buf = ByteArray(STREAM_BLOCK_FRAMES * header.bytesPerFrame)
@@ -360,6 +365,7 @@ object GapRemoverEngine {
                         }
                         else -> repeat(sampleCount) { floats[it] = le.short / 32768.0f }
                     }
+                    eq.processInterleavedInPlace(floats, sampleCount)
                     for (f in 0 until framesRead) {
                         val absFrame = framePos + f
                         var env = gain
@@ -372,7 +378,7 @@ object GapRemoverEngine {
                         }
                         val base = f * ch
                         for (c in 0 until ch) {
-                            floats[base + c] = (floats[base + c] * env).coerceIn(-1.0f, 1.0f)
+                            floats[base + c] = com.naqistudio.app.core.audio.LoudnessMeter.softLimit(floats[base + c] * env)
                         }
                     }
                     writer.writeSamples(floats)
@@ -386,6 +392,57 @@ object GapRemoverEngine {
             tmpOut.delete()
         }
         return wavFile
+    }
+
+    /**
+     * Automatic music **sidechain ducking** driven by isolated `vocalsWav` energy:
+     * lowers `instrumentalWav` smoothly by [duckDb] whenever voice exceeds [thresholdDb]
+     * with smooth attack/release (ideal for podcasts, reels, and voiceovers!).
+     */
+    fun applyAutoDuckingWav(
+        vocalsWav: File,
+        instrumentalWav: File,
+        outDuckedWav: File,
+        duckDb: Float = -10f,
+        thresholdDb: Float = -32f,
+        frameMs: Int = 20
+    ): File {
+        val (vocDbs, _) = computeWavFrameDbs(vocalsWav, frameMs)
+        val hdr = AudioGainUtils.readWavHeader(instrumentalWav)
+        val sr = hdr.sampleRateHz
+        val ch = hdr.channels
+        val duckGain = Math.pow(10.0, duckDb.coerceIn(-24f, 0f) / 20.0).toFloat()
+        val windowFrames = maxOf(1, (sr * frameMs) / 1000)
+
+        val envGain = FloatArray(vocDbs.size)
+        var cur = 1.0f
+        for (i in vocDbs.indices) {
+            val target = if (vocDbs[i] >= thresholdDb) duckGain else 1.0f
+            val coef = if (target < cur) 0.35f else 0.08f // fast attack, smooth release
+            cur += (target - cur) * coef
+            envGain[i] = cur
+        }
+
+        val raw = ByteArray(STREAM_BLOCK_FRAMES * hdr.bytesPerFrame)
+        outDuckedWav.parentFile?.mkdirs()
+        WavWriter(outDuckedWav, sr, ch, WavWriter.Format.PCM_16).use { writer ->
+            RandomAccessFile(instrumentalWav, "r").use { raf ->
+                var pos = 0L
+                while (pos < hdr.totalFrames) {
+                    val count = minOf(STREAM_BLOCK_FRAMES.toLong(), hdr.totalFrames - pos).toInt()
+                    val buf = readFramesSafe(raf, hdr, pos, count, raw)
+                    for (f in 0 until count) {
+                        val winIdx = ((pos + f) / windowFrames).toInt().coerceIn(0, envGain.lastIndex.coerceAtLeast(0))
+                        val g = if (envGain.isNotEmpty()) envGain[winIdx] else 1.0f
+                        val base = f * ch
+                        for (c in 0 until ch) buf[base + c] = (buf[base + c] * g).coerceIn(-1f, 1f)
+                    }
+                    writer.writeSamples(buf)
+                    pos += count
+                }
+            }
+        }
+        return outDuckedWav
     }
 
     private fun writeSilence(writer: WavWriter, durationMs: Long, sr: Int, ch: Int) {
@@ -451,10 +508,132 @@ object GapRemoverEngine {
             val buf = readFramesSafe(raf, header, startFrame + pos, count, raw)
             val compressed = timeCompressPreservePitch(buf, ch, sr, factor)
             val outFrames = (compressed.size / ch).toLong()
-            val effFade = minOf(fadeFrames.toLong(), outFrames / 2)
-            applyChunkEdgeFadeAndGain(compressed, ch, 0L, outFrames, effFade, gain)
+            val fadeStart = if (pos == 0L) minOf(fadeFrames.toLong(), outFrames / 2) else 0L
+            val fadeEnd = if (pos + count >= totalSegFrames) minOf(fadeFrames.toLong(), outFrames / 2) else 0L
+            applySegmentEdgeFadeAndGain(compressed, ch, fadeStart, fadeEnd, gain)
             writer.writeSamples(compressed)
             pos += count
+        }
+    }
+
+    /**
+     * Streams and mixes an arbitrary number of synchronized stems (`2 / 4 / 6` stems)
+     * using the exact same [KeepSegment] list, global headroom ceiling, and pitch-preserving `SPEED_UP`.
+     */
+    fun renderSynchronizedMultiStemMix(
+        stems: List<Pair<File, Float>>,
+        outputMixWav: File,
+        segments: List<KeepSegment>,
+        crossfadeMs: Long = 35L,
+        speedUpFactor: Float = 2.0f,
+        outputFormat: WavWriter.Format = WavWriter.Format.PCM_16
+    ): File {
+        val activeStems = stems.filter { it.first.exists() && it.second > 0.0001f }
+        require(activeStems.isNotEmpty()) { "كل المسارات مكتومة — فعّل مساراً واحداً على الأقل." }
+        if (activeStems.size == 1) {
+            val (file, g) = activeStems.first()
+            return renderWavWithSegments(file, outputMixWav, segments, crossfadeMs, speedUpFactor, applyHeadroom = true, outputFormat = outputFormat)
+                .also { if (g != 1.0f && g > 0f) applyScaleSafe(it, g, outputFormat) }
+        }
+
+        val headers = activeStems.map { AudioGainUtils.readWavHeader(it.first) }
+        val refHdr = headers.first()
+        val sr = refHdr.sampleRateHz
+        val ch = refHdr.channels
+        val fadeFrames = maxOf(0, ((crossfadeMs * sr) / 1000L).toInt())
+
+        // Less pessimistic RSS/headroom blend prevents multi-stem mixes from dropping 6 dB unnecessarily.
+        val peakSum = activeStems.indices.sumOf { i ->
+            (AudioGainUtils.measureWavPeak(activeStems[i].first) * activeStems[i].second).toDouble()
+        }.toFloat()
+        val globalGain = AudioGainUtils.computeHeadroomGain(peakSum * 0.85f)
+
+        outputMixWav.parentFile?.mkdirs()
+        WavWriter(outputMixWav, sr, ch, outputFormat).use { writer ->
+            val rafs = activeStems.map { RandomAccessFile(it.first, "r") }
+            val scratches = headers.map { ByteArray(STREAM_BLOCK_FRAMES * it.bytesPerFrame) }
+            try {
+                for (seg in segments) {
+                    when (seg.action) {
+                        SegmentAction.CUT -> continue
+                        SegmentAction.MUTE -> writeSilence(writer, seg.durationMs, sr, ch)
+                        SegmentAction.KEEP -> {
+                            val startFrame = ((seg.startMs * sr) / 1000L).coerceIn(0L, refHdr.totalFrames)
+                            val endFrame = ((seg.endMs * sr) / 1000L).coerceIn(startFrame, refHdr.totalFrames)
+                            val segFrames = endFrame - startFrame
+                            if (segFrames <= 0L) continue
+                            val effFade = minOf(fadeFrames.toLong(), segFrames / 2)
+                            var pos = 0L
+                            while (pos < segFrames) {
+                                val count = minOf(STREAM_BLOCK_FRAMES.toLong(), segFrames - pos).toInt()
+                                val mixed = FloatArray(count * ch)
+                                for (si in rafs.indices) {
+                                    val g = activeStems[si].second
+                                    val sf = readFramesSafe(rafs[si], headers[si], startFrame + pos, count, scratches[si])
+                                    val lim = minOf(sf.size, mixed.size)
+                                    for (idx in 0 until lim) mixed[idx] += sf[idx] * g
+                                }
+                                applyChunkEdgeFadeAndGain(mixed, ch, pos, segFrames, effFade, globalGain)
+                                writer.writeSamples(mixed)
+                                pos += count
+                            }
+                        }
+                        SegmentAction.SPEED_UP -> {
+                            val startFrame = ((seg.startMs * sr) / 1000L).coerceIn(0L, refHdr.totalFrames)
+                            val endFrame = ((seg.endMs * sr) / 1000L).coerceIn(startFrame, refHdr.totalFrames)
+                            val totalSegFrames = endFrame - startFrame
+                            if (totalSegFrames <= 0L) continue
+                            val chunkFrames = sr * 10
+                            val factor = speedUpFactor.coerceAtLeast(1.1f)
+                            val bigScratches = headers.map { ByteArray(minOf(chunkFrames.toLong(), totalSegFrames).toInt() * it.bytesPerFrame) }
+                            var pos = 0L
+                            while (pos < totalSegFrames) {
+                                val count = minOf(chunkFrames.toLong(), totalSegFrames - pos).toInt()
+                                val mixed = FloatArray(count * ch)
+                                for (si in rafs.indices) {
+                                    val g = activeStems[si].second
+                                    val sf = readFramesSafe(rafs[si], headers[si], startFrame + pos, count, bigScratches[si])
+                                    val lim = minOf(sf.size, mixed.size)
+                                    for (idx in 0 until lim) mixed[idx] += sf[idx] * g
+                                }
+                                val compressed = timeCompressPreservePitch(mixed, ch, sr, factor)
+                                val outFrames = (compressed.size / ch).toLong()
+                                val fadeStart = if (pos == 0L) minOf(fadeFrames.toLong(), outFrames / 2) else 0L
+                                val fadeEnd = if (pos + count >= totalSegFrames) minOf(fadeFrames.toLong(), outFrames / 2) else 0L
+                                applySegmentEdgeFadeAndGain(compressed, ch, fadeStart, fadeEnd, globalGain)
+                                writer.writeSamples(compressed)
+                                pos += count
+                            }
+                        }
+                    }
+                }
+            } finally {
+                rafs.forEach { runCatching { it.close() } }
+            }
+        }
+        return outputMixWav
+    }
+
+    private fun applyScaleSafe(wavFile: File, gain: Float, outputFormat: WavWriter.Format) {
+        val header = AudioGainUtils.readWavHeader(wavFile)
+        val tmp = File(wavFile.parentFile, "${wavFile.name}.scale.tmp")
+        val raw = ByteArray(STREAM_BLOCK_FRAMES * header.bytesPerFrame)
+        WavWriter(tmp, header.sampleRateHz, header.channels, outputFormat).use { writer ->
+            RandomAccessFile(wavFile, "r").use { raf ->
+                var pos = 0L
+                while (pos < header.totalFrames) {
+                    val count = minOf(STREAM_BLOCK_FRAMES.toLong(), header.totalFrames - pos).toInt()
+                    val buf = readFramesSafe(raf, header, pos, count, raw)
+                    AudioGainUtils.applyGainInPlace(buf, gain)
+                    writer.writeSamples(buf)
+                    pos += count
+                }
+            }
+        }
+        wavFile.delete()
+        if (!tmp.renameTo(wavFile)) {
+            tmp.copyTo(wavFile, overwrite = true)
+            tmp.delete()
         }
     }
 
@@ -530,14 +709,15 @@ object GapRemoverEngine {
             }
             val compressed = timeCompressPreservePitch(mixed, ch, sr, factor)
             val outFrames = (compressed.size / ch).toLong()
-            val effFade = minOf(fadeFrames.toLong(), outFrames / 2)
-            applyChunkEdgeFadeAndGain(compressed, ch, 0L, outFrames, effFade, globalGain)
+            val fadeStart = if (pos == 0L) minOf(fadeFrames.toLong(), outFrames / 2) else 0L
+            val fadeEnd = if (pos + count >= totalSegFrames) minOf(fadeFrames.toLong(), outFrames / 2) else 0L
+            applySegmentEdgeFadeAndGain(compressed, ch, fadeStart, fadeEnd, globalGain)
             writer.writeSamples(compressed)
             pos += count
         }
     }
 
-    /** Zero-pads gracefully if a stem ends slightly early due to MP3 encoder padding. */
+    /** Zero-pads gracefully if a stem ends slightly early; supports 16-bit, 24-bit, and Float32 WAV. */
     private fun readFramesSafe(
         raf: RandomAccessFile,
         header: AudioGainUtils.WavHeader,
@@ -554,12 +734,50 @@ object GapRemoverEngine {
         val read = raf.read(buf, 0, byteLen)
         if (read <= 0) return out
         val le = ByteBuffer.wrap(buf, 0, read).order(ByteOrder.LITTLE_ENDIAN)
-        val samplesRead = if (header.audioFormat == 3) read / 4 else read / 2
-        val limit = minOf(samplesRead, out.size)
-        for (i in 0 until limit) {
-            out[i] = if (header.audioFormat == 3) le.float else le.short / 32768.0f
+        when {
+            header.audioFormat == 3 -> {
+                val limit = minOf(read / 4, out.size)
+                for (i in 0 until limit) out[i] = le.float
+            }
+            header.bitsPerSample == 24 -> {
+                val limit = minOf(read / 3, out.size)
+                var off = 0
+                for (i in 0 until limit) {
+                    val b0 = buf[off].toInt() and 0xFF
+                    val b1 = buf[off + 1].toInt() and 0xFF
+                    val b2 = buf[off + 2].toInt()
+                    out[i] = ((b2 shl 16) or (b1 shl 8) or b0) / 8388608.0f
+                    off += 3
+                }
+            }
+            else -> {
+                val limit = minOf(read / 2, out.size)
+                for (i in 0 until limit) out[i] = le.short / 32768.0f
+            }
         }
         return out
+    }
+
+    private fun applySegmentEdgeFadeAndGain(
+        samples: FloatArray,
+        channels: Int,
+        fadeInFrames: Long,
+        fadeOutFrames: Long,
+        gain: Float
+    ) {
+        val totalFrames = (samples.size / channels).toLong()
+        for (f in 0L until totalFrames) {
+            var env = gain
+            if (fadeInFrames > 0L && f < fadeInFrames) env *= f.toFloat() / fadeInFrames.toFloat()
+            val fromEnd = totalFrames - 1L - f
+            if (fadeOutFrames > 0L && fromEnd < fadeOutFrames) env *= fromEnd.toFloat() / fadeOutFrames.toFloat()
+            if (env != 1.0f) {
+                val base = (f * channels).toInt()
+                for (c in 0 until channels) {
+                    samples[base + c] = (samples[base + c] * env).coerceIn(-1.0f, 1.0f)
+                }
+            }
+        }
     }
 
     private fun applyChunkEdgeFadeAndGain(
@@ -596,21 +814,47 @@ object GapRemoverEngine {
         val frameDbs = FloatArray(numWindows) { -120f }
 
         val readBuf = ByteArray(windowFrames * header.bytesPerFrame)
+        val floatBuf = FloatArray(windowFrames * header.channels)
+        val le = ByteBuffer.wrap(readBuf).order(ByteOrder.LITTLE_ENDIAN)
         RandomAccessFile(wavFile, "r").use { raf ->
             raf.seek(header.dataOffset)
             for (w in 0 until numWindows) {
                 val read = raf.read(readBuf)
                 if (read <= 0) break
-                val sampleCount = if (header.audioFormat == 3) read / 4 else read / 2
-                val floats = FloatArray(sampleCount)
-                val le = ByteBuffer.wrap(readBuf, 0, read).order(ByteOrder.LITTLE_ENDIAN)
-                if (header.audioFormat == 3) {
-                    repeat(sampleCount) { floats[it] = le.float }
-                } else {
-                    repeat(sampleCount) { floats[it] = le.short / 32768.0f }
+                val ch = header.channels
+                val framesRead = read / header.bytesPerFrame
+                if (framesRead <= 0) break
+                le.position(0)
+                le.limit(read)
+                val samplesRead = framesRead * ch
+                when {
+                    header.audioFormat == 3 -> {
+                        for (i in 0 until samplesRead) floatBuf[i] = le.float
+                    }
+                    header.bitsPerSample == 24 -> {
+                        var off = 0
+                        for (i in 0 until samplesRead) {
+                            val b0 = readBuf[off].toInt() and 0xFF
+                            val b1 = readBuf[off + 1].toInt() and 0xFF
+                            val b2 = readBuf[off + 2].toInt()
+                            floatBuf[i] = ((b2 shl 16) or (b1 shl 8) or b0) / 8388608.0f
+                            off += 3
+                        }
+                    }
+                    else -> {
+                        for (i in 0 until samplesRead) floatBuf[i] = le.short / 32768.0f
+                    }
                 }
-                val db = RmsEnergyDetector.computeFrameDb(floats, header.channels, header.sampleRateHz, frameMs)
-                frameDbs[w] = db.firstOrNull() ?: -120f
+                var sumSq = 0.0
+                for (f in 0 until framesRead) {
+                    var mono = 0.0
+                    val base = f * ch
+                    for (c in 0 until ch) mono += floatBuf[base + c]
+                    mono /= ch
+                    sumSq += mono * mono
+                }
+                val rms = kotlin.math.sqrt(sumSq / framesRead)
+                frameDbs[w] = if (rms <= 1e-6) -120f else (20.0 * kotlin.math.log10(rms)).toFloat()
             }
         }
         return frameDbs to header.durationMs

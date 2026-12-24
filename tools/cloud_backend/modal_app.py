@@ -37,7 +37,9 @@ DEREVERB_FALLBACK = "UVR-DeEcho-DeReverb.pth"
 
 SUPPORTED_MODELS: dict[str, dict[str, str]] = {
     "mdx23c_instvoc_hq": {"filename": "MDX23C-8KFFT-InstVoc_HQ.ckpt", "label": "MDX23C HQ"},
+    "mel_band_roformer": {"filename": "vocals_mel_band_roformer.ckpt", "label": "Mel-RoFormer"},
     "bs_roformer_317": {"filename": "model_bs_roformer_ep_317_sdr_12.9755.ckpt", "label": "BS-RoFormer"},
+    "karaoke_becruily": {"filename": "mel_band_roformer_karaoke_becruily.ckpt", "label": "Karaoke Pro"},
     "inst_hq_5": {"filename": "UVR-MDX-NET-Inst_HQ_5.onnx", "label": "Inst_HQ_5"},
     "htdemucs_ft": {"filename": "htdemucs_ft.yaml", "label": "HTDemucs 4-Stem"},
     "htdemucs_6s": {"filename": "htdemucs_6s.yaml", "label": "HTDemucs 6-Stem"},
@@ -45,17 +47,17 @@ SUPPORTED_MODELS: dict[str, dict[str, str]] = {
 
 PRESET_CONFIGS = {
     "standard": {"model_id": None, "force_dereverb": False, "multi_stem": False},
-    "acapella": {"model_id": "bs_roformer_317", "force_dereverb": True, "multi_stem": False},
-    "karaoke": {"model_id": "inst_hq_5", "force_dereverb": False, "multi_stem": False},
+    "acapella": {"model_id": "mel_band_roformer", "force_dereverb": True, "multi_stem": False},
+    "karaoke": {"model_id": "karaoke_becruily", "force_dereverb": False, "multi_stem": False},
     "podcast": {"model_id": "mdx23c_instvoc_hq", "force_dereverb": True, "multi_stem": False},
     "stems4": {"model_id": "htdemucs_ft", "force_dereverb": False, "multi_stem": True},
     "stems6": {"model_id": "htdemucs_6s", "force_dereverb": False, "multi_stem": True},
 }
 
 QUALITY_PARAMS = {
-    "fast": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 2, "overlap": 1, "pitch_shift": 0},
-    "balanced": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 2, "overlap": 2, "pitch_shift": 0},
-    "quality": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 1, "overlap": 4, "pitch_shift": 0},
+    "fast": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 4, "overlap": 1, "pitch_shift": 0},
+    "balanced": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 4, "overlap": 2, "pitch_shift": 0},
+    "quality": {"segment_size": 256, "override_model_segment_size": False, "batch_size": 2, "overlap": 4, "pitch_shift": 0},
     "low_vram": {"segment_size": 128, "override_model_segment_size": True, "batch_size": 1, "overlap": 1, "pitch_shift": 0},
 }
 
@@ -66,6 +68,7 @@ image = (
         "fastapi[standard]>=0.115",
         "python-multipart>=0.0.12",
         "audio-separator[gpu]>=0.24",
+        "soundfile>=0.12",
     )
 )
 
@@ -127,8 +130,8 @@ class SeparatorService:
             self._release_cuda()
             self.separator = Separator(
                 model_file_dir=MODEL_CACHE_DIR,
-                output_format="MP3",
-                output_bitrate=bitrate,
+                output_format="WAV",
+                use_soundfile=True,
                 use_autocast=True,
                 normalization_threshold=0.94,
                 mdxc_params=dict(params),
@@ -187,6 +190,7 @@ class SeparatorService:
         apply_dereverb: bool = False,
         preset_id: str = "standard",
         quality_key: str = "balanced",
+        output_format: str = "mp3",
     ) -> bytes:
         preset = PRESET_CONFIGS.get(preset_id, PRESET_CONFIGS["standard"])
         eff_model_id = preset["model_id"] or model_id
@@ -257,11 +261,32 @@ class SeparatorService:
                     except Exception as exc:
                         print(f"Dereverb candidate {candidate} skipped: {exc}")
 
+            bitrate = {"fast": "128k", "balanced": "192k", "quality": "320k"}.get(used_profile, "192k")
+            opus_br = {"fast": "96k", "balanced": "128k", "quality": "192k"}.get(used_profile, "128k")
+            fmt = output_format.lower() if output_format.lower() in ("mp3", "flac", "m4a", "ogg", "wav") else "mp3"
             zip_path = tmp / "stems.zip"
             with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
                 for key, path in stems_map.items():
-                    if path.exists():
-                        zf.write(path, arcname=f"{key}{path.suffix.lower()}")
+                    if not path.exists():
+                        continue
+                    if fmt == "wav" and path.suffix.lower() == ".wav":
+                        out_p = path
+                    else:
+                        out_p = out_dir / f"{key}_final.{fmt}"
+                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-threads", "0", "-i", str(path)]
+                        if fmt == "flac":
+                            cmd.extend(["-c:a", "flac", "-compression_level", "3"])
+                        elif fmt == "wav":
+                            cmd.extend(["-c:a", "pcm_s24le"])
+                        elif fmt == "m4a":
+                            cmd.extend(["-c:a", "aac", "-b:a", bitrate, "-movflags", "+faststart"])
+                        elif fmt == "ogg":
+                            cmd.extend(["-c:a", "libopus", "-b:a", opus_br])
+                        else:
+                            cmd.extend(["-c:a", "libmp3lame", "-b:a", bitrate])
+                        cmd.append(str(out_p))
+                        subprocess.run(cmd, check=True)
+                    zf.write(out_p, arcname=f"{key}{out_p.suffix.lower()}")
 
             return zip_path.read_bytes()
 
@@ -291,10 +316,85 @@ def web_app():
     def health():
         return {
             "status": "ok",
+            "backend": "modal-t4",
+            "speed_mode": "turbo_v3_modal",
+            "gpus": 1,
+            "cuda": True,
+            "async_jobs": True,
+            "features": ["karaoke_pro", "output_formats"],
             "presets": list(PRESET_CONFIGS.keys()),
             "qualities": ["fast", "balanced", "quality"],
             "models": [{"id": k, "label": v["label"]} for k, v in SUPPORTED_MODELS.items()],
         }
+
+    @api.post("/jobs", status_code=202)
+    async def create_job(
+        file: UploadFile = File(...),
+        model_id: str = Form("mdx23c_instvoc_hq"),
+        dereverb: str = Form("false"),
+        preset: str = Form("standard"),
+        quality: str = Form("balanced"),
+        output_format: str = Form("mp3"),
+        authorization: str | None = Header(default=None),
+    ):
+        """Async job route matching `kaggle_server.py` (uses Modal FunctionCall)."""
+        verify_token(authorization)
+        preset_id = preset.strip().lower() if preset.strip().lower() in PRESET_CONFIGS else "standard"
+        quality_key = quality.strip().lower() if quality.strip().lower() in ("fast", "balanced", "quality") else "balanced"
+        out_fmt = output_format.strip().lower() if output_format.strip().lower() in ("mp3", "flac", "m4a", "ogg", "wav") else "mp3"
+        if preset_id == "standard" and model_id not in SUPPORTED_MODELS:
+            raise HTTPException(status_code=400, detail=f"Unsupported model_id: {model_id}")
+
+        apply_dereverb = dereverb.strip().lower() in ("1", "true", "yes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="File exceeds 120 MB limit.")
+            chunks.append(chunk)
+        if total == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        suffix = Path(file.filename or "input.wav").suffix.lower() or ".wav"
+        call = SeparatorService().run_separation.spawn(b"".join(chunks), suffix, model_id, apply_dereverb, preset_id, quality_key, out_fmt)
+        return {"job_id": call.object_id, "status": "queued"}
+
+    @api.get("/jobs/{job_id}")
+    def get_job_status(job_id: str, authorization: str | None = Header(default=None)):
+        verify_token(authorization)
+        try:
+            call = modal.functions.FunctionCall.from_id(job_id)
+            try:
+                call.get(timeout=0)
+                return {"job_id": job_id, "status": "done", "progress": 100.0, "step_text": "", "eta_s": 0, "elapsed_s": 0, "size_mb": None, "stems": [], "error": None}
+            except TimeoutError:
+                return {"job_id": job_id, "status": "separating", "progress": -1.0, "step_text": "", "eta_s": None, "elapsed_s": 0, "size_mb": None, "stems": [], "error": None}
+        except Exception as exc:
+            return {"job_id": job_id, "status": "failed", "error": str(exc)}
+
+    @api.get("/jobs/{job_id}/result")
+    def download_job_result(job_id: str, authorization: str | None = Header(default=None)):
+        verify_token(authorization)
+        call = modal.functions.FunctionCall.from_id(job_id)
+        zip_bytes = call.get(timeout=30)
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": "attachment; filename=stems.zip", "Content-Length": str(len(zip_bytes))},
+        )
+
+    @api.delete("/jobs/{job_id}")
+    def cancel_job(job_id: str, authorization: str | None = Header(default=None)):
+        verify_token(authorization)
+        try:
+            modal.functions.FunctionCall.from_id(job_id).cancel()
+        except Exception:
+            pass
+        return {"job_id": job_id, "status": "cancelled"}
 
     @api.post("/separate")
     async def separate(
@@ -303,11 +403,13 @@ def web_app():
         dereverb: str = Form("false"),
         preset: str = Form("standard"),
         quality: str = Form("balanced"),
+        output_format: str = Form("mp3"),
         authorization: str | None = Header(default=None),
     ):
         verify_token(authorization)
         preset_id = preset.strip().lower() if preset.strip().lower() in PRESET_CONFIGS else "standard"
         quality_key = quality.strip().lower() if quality.strip().lower() in ("fast", "balanced", "quality") else "balanced"
+        out_fmt = output_format.strip().lower() if output_format.strip().lower() in ("mp3", "flac", "m4a", "ogg", "wav") else "mp3"
         if preset_id == "standard" and model_id not in SUPPORTED_MODELS:
             raise HTTPException(status_code=400, detail=f"Unsupported model_id: {model_id}")
 
@@ -319,7 +421,7 @@ def web_app():
             raise HTTPException(status_code=413, detail="File exceeds 120 MB limit.")
 
         suffix = Path(file.filename or "input.wav").suffix.lower() or ".wav"
-        zip_bytes = SeparatorService().run_separation.remote(data, suffix, model_id, apply_dereverb, preset_id, quality_key)
+        zip_bytes = SeparatorService().run_separation.remote(data, suffix, model_id, apply_dereverb, preset_id, quality_key, out_fmt)
         return Response(
             content=zip_bytes,
             media_type="application/zip",

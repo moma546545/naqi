@@ -3,6 +3,8 @@ package com.naqistudio.app.ui
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -11,6 +13,9 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.naqistudio.app.core.audio.AacM4aExporter
+import com.naqistudio.app.core.audio.EqSettings
+import com.naqistudio.app.core.audio.ExportProfile
+import com.naqistudio.app.core.audio.MasterTarget
 import com.naqistudio.app.core.audio.OggOpusExporter
 import com.naqistudio.app.core.audio.AudioDecodeHelper
 import com.naqistudio.app.core.audio.AudioGainUtils
@@ -20,6 +25,7 @@ import com.naqistudio.app.core.audio.ExportedMediaResult
 import com.naqistudio.app.core.audio.MediaDecoder
 import com.naqistudio.app.core.audio.MixerState
 import com.naqistudio.app.core.audio.MultiTrackPlayer
+import com.naqistudio.app.core.audio.NaqiMediaController
 import com.naqistudio.app.core.audio.PublicExporter
 import com.naqistudio.app.core.audio.WavWriter
 import com.naqistudio.app.core.audio.WaveformExtractor
@@ -31,7 +37,9 @@ import com.naqistudio.app.ml.cloud.ActiveCloudJob
 import com.naqistudio.app.ml.cloud.ActiveJobStore
 import com.naqistudio.app.ml.cloud.CloudConfig
 import com.naqistudio.app.ml.cloud.CloudConfigStore
+import com.naqistudio.app.ml.cloud.CloudOutputFormat
 import com.naqistudio.app.ml.cloud.CloudPreset
+import com.naqistudio.app.ml.cloud.CloudProgressUpdate
 import com.naqistudio.app.ml.cloud.CloudSeparatorClient
 import com.naqistudio.app.ml.vad.GapDetectionMode
 import com.naqistudio.app.ml.vad.GapDetectorConfig
@@ -103,6 +111,12 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var instrumentalPeaks by mutableStateOf(FloatArray(0))
         private set
+    var extraStemPeaks by mutableStateOf<Map<String, FloatArray>>(emptyMap())
+        private set
+    var stemLevels by mutableStateOf<Map<String, Float>>(emptyMap())
+        private set
+    var sampleRateHz by mutableIntStateOf(44100)
+        private set
     var durationMs by mutableLongStateOf(0L)
         private set
     var positionMs by mutableLongStateOf(0L)
@@ -114,6 +128,20 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     var gapConfig by mutableStateOf(GapDetectorConfig())
         private set
     var masteringEnabled by mutableStateOf(false)
+        private set
+    var masterTarget by mutableStateOf(MasterTarget.YOUTUBE)
+        private set
+    var eqSettings by mutableStateOf(EqSettings())
+        private set
+    var autoDuckEnabled by mutableStateOf(false)
+        private set
+    var isTranscribing by mutableStateOf(false)
+        private set
+    var loopStartMs by mutableStateOf<Long?>(null)
+        private set
+    var loopEndMs by mutableStateOf<Long?>(null)
+        private set
+    var selectedProjectIds by mutableStateOf<Set<String>>(emptySet())
         private set
     var skipGapsLive by mutableStateOf(true)
         private set
@@ -140,6 +168,24 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     private var player: MultiTrackPlayer? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mediaController = NaqiMediaController(
+        context = app,
+        onTogglePlay = { mainHandler.post { togglePlayback() } },
+        onSeekMs = { ms -> mainHandler.post { seekToMs(ms) } },
+        onStop = {
+            mainHandler.post {
+                player?.stop()
+                isPlaying = false
+                stemLevels = emptyMap()
+                updateMediaSessionState(false)
+            }
+        }
+    )
+
+    private fun updateMediaSessionState(playing: Boolean) {
+        mediaController.updatePlaybackState(playing, positionMs)
+    }
 
     init {
         refreshProjectsAndStorage()
@@ -147,6 +193,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         cancelBatchFlag.set(true)
+        mediaController.close()
         player?.close()
         player = null
         super.onCleared()
@@ -322,11 +369,25 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         if (separationState.isRunning) return
         val cfg = cloudConfig
         if (!cfg.isConfigured || cfg.apiToken.isBlank()) return
-        separationState = SeparationUiState(isRunning = true, progress = 0.5f, statusText = "استئناف «${pending.title}»…")
+        val started = pending.startedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        separationState = SeparationUiState(
+            isRunning = true,
+            progress = 0.28f,
+            phaseIndex = 1,
+            startedAtMs = started,
+            statusText = "استئناف «${pending.title}»…"
+        )
         activeCloudTask = viewModelScope.launch {
             runCatching {
-                finalizeCloudJob(pending, cfg) { status ->
-                    separationState = SeparationUiState(isRunning = true, progress = 0.6f, statusText = status)
+                finalizeCloudJob(pending, cfg) { upd ->
+                    val safeProgress = maxOf(separationState.progress, upd.progress.coerceIn(0f, 0.99f))
+                    separationState = separationState.copy(
+                        isRunning = true,
+                        progress = safeProgress,
+                        phaseIndex = upd.phaseIndex,
+                        etaSeconds = upd.etaSeconds,
+                        statusText = upd.statusText
+                    )
                 }
             }.onSuccess { (project, elapsedMs) ->
                 activeJobStore.clear()
@@ -347,8 +408,15 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         val media = importedMedia ?: return
         val cfg = cloudConfig
         val isTrimmed = media.durationMs > 2000L && (trimStartMs > 0L || trimEndMs < media.durationMs - 200L)
+        val started = System.currentTimeMillis()
 
-        separationState = SeparationUiState(isRunning = true, progress = 0.08f, statusText = "جاري التجهيز…")
+        separationState = SeparationUiState(
+            isRunning = true,
+            progress = 0.01f,
+            phaseIndex = 0,
+            startedAtMs = started,
+            statusText = "جاري تجهيز الملف…"
+        )
         activeCloudTask = viewModelScope.launch {
             runCatching {
                 separateSingleMedia(
@@ -356,8 +424,15 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                     cfg = cfg,
                     startMs = if (isTrimmed) trimStartMs else 0L,
                     endMs = if (isTrimmed) trimEndMs else null
-                ) { status ->
-                    separationState = SeparationUiState(isRunning = true, progress = 0.55f, statusText = status)
+                ) { upd ->
+                    val safeProgress = maxOf(separationState.progress, upd.progress.coerceIn(0f, 0.99f))
+                    separationState = separationState.copy(
+                        isRunning = true,
+                        progress = safeProgress,
+                        phaseIndex = upd.phaseIndex,
+                        etaSeconds = upd.etaSeconds,
+                        statusText = upd.statusText
+                    )
                 }
             }.onSuccess { (project, elapsedMs) ->
                 separationState = SeparationUiState(isRunning = false, progress = 1f, statusText = "تم في ${"%.1f".format(elapsedMs / 1000f)} ثانية")
@@ -377,7 +452,14 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         if (batchItems.isEmpty()) return
         val cfg = cloudConfig
         cancelBatchFlag.set(false)
-        separationState = SeparationUiState(isRunning = true, progress = 0f, statusText = "بدء الدفعة…")
+        val batchStart = System.currentTimeMillis()
+        separationState = SeparationUiState(
+            isRunning = true,
+            progress = 0.01f,
+            phaseIndex = 0,
+            startedAtMs = batchStart,
+            statusText = "بدء الدفعة…"
+        )
 
         activeCloudTask = viewModelScope.launch {
             val total = batchItems.size
@@ -386,15 +468,23 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 if (cancelBatchFlag.get()) break
                 val item = batchItems[i]
                 updateBatchItem(i, BatchStatus.RUNNING)
-                separationState = SeparationUiState(
+                separationState = separationState.copy(
                     isRunning = true,
                     progress = i.toFloat() / total,
+                    phaseIndex = 0,
+                    etaSeconds = null,
                     statusText = "${i + 1}/$total — ${item.displayName}"
                 )
                 runCatching {
                     val meta = AudioImporter.inspect(appContext, Uri.parse(item.uriString))
-                    separateSingleMedia(meta, cfg, 0L, null) { status ->
-                        separationState = separationState.copy(statusText = "${i + 1}/$total — $status")
+                    separateSingleMedia(meta, cfg, 0L, null) { upd ->
+                        val batchProgress = (i.toFloat() + upd.progress.coerceIn(0f, 1f)) / total
+                        separationState = separationState.copy(
+                            progress = maxOf(separationState.progress, batchProgress),
+                            phaseIndex = upd.phaseIndex,
+                            etaSeconds = upd.etaSeconds,
+                            statusText = "${i + 1}/$total — ${upd.statusText}"
+                        )
                     }
                 }.onSuccess {
                     succeeded++
@@ -425,54 +515,94 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         cfg: CloudConfig,
         startMs: Long,
         endMs: Long?,
-        onStatus: (String) -> Unit
+        onProgress: (CloudProgressUpdate) -> Unit
     ): Pair<StudioProject, Long> {
         val isTrimmed = endMs != null || startMs > 0L
         val unique = UUID.randomUUID().toString().replace("-", "").take(6)
         val projectId = "${safeStem(media.displayName).take(14)}_${System.currentTimeMillis().toString(36)}_$unique"
         val workDir = File(appContext.filesDir, "jobs/$projectId").apply { mkdirs() }
         val origWav = File(workDir, "original.wav")
+        val wantsLossless = cfg.outputFormat == CloudOutputFormat.FLAC || cfg.outputFormat == CloudOutputFormat.WAV
 
         val uploadFile: File
         val uploadFilename: String
         var tempCopiedUpload: File? = null
-        if (!media.hasVideoTrack && !isTrimmed) {
-            onStatus("تجهيز الملف للرفع السريع…")
-            val ext = media.displayName.substringAfterLast('.', "").lowercase()
-                .takeIf { it.isNotEmpty() && it.length <= 5 } ?: "mp3"
+        val ext = media.displayName.substringAfterLast('.', "").lowercase()
+            .takeIf { it.isNotEmpty() && it.length <= 5 } ?: "mp3"
+        val alreadyCompact = ext in setOf("mp3", "m4a", "aac", "ogg", "opus")
+
+        if (!media.hasVideoTrack && !isTrimmed && (alreadyCompact || wantsLossless)) {
+            onProgress(CloudProgressUpdate(0.02f, 0, "تجهيز الملف للرفع السريع…"))
             val copied = File(workDir, "source_upload.$ext")
             withContext(Dispatchers.IO) {
                 appContext.contentResolver.openInputStream(Uri.parse(media.uriString))?.use { src ->
-                    copied.outputStream().use { dst -> src.copyTo(dst, 64 * 1024) }
+                    copied.outputStream().use { dst -> src.copyTo(dst, 128 * 1024) }
                 } ?: error("تعذّر قراءة الملف.")
             }
-            uploadFile = copied
-            tempCopiedUpload = copied
-            uploadFilename = "${safeStem(media.displayName)}.$ext"
+            val copiedMb = copied.length() / 1048576.0
+            if (!wantsLossless && !alreadyCompact && copiedMb > 14.0) {
+                // Big WAV/FLAC -> compress to transparent AAC 256k (~5-6 MB) for 6-8x faster upload!
+                onProgress(CloudProgressUpdate(0.03f, 0, "ضغط ذكي للرفع السريع (${"%.0f".format(copiedMb)} MB)…"))
+                val fastM4a = runCatching {
+                    val tmpWav = File(workDir, "_up_tmp.wav")
+                    MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.fromFile(copied), tmpWav)
+                    val outM4a = File(workDir, "_upload_fast.m4a")
+                    AacM4aExporter.exportFromWav(tmpWav, outM4a, bitrateBps = 256_000)
+                    tmpWav.delete()
+                    outM4a
+                }.getOrNull()
+                if (fastM4a != null && fastM4a.exists() && fastM4a.length() < copied.length()) {
+                    copied.delete()
+                    uploadFile = fastM4a
+                    tempCopiedUpload = fastM4a
+                    uploadFilename = "${safeStem(media.displayName)}.m4a"
+                } else {
+                    fastM4a?.delete()
+                    uploadFile = copied
+                    tempCopiedUpload = copied
+                    uploadFilename = "${safeStem(media.displayName)}.$ext"
+                }
+            } else {
+                uploadFile = copied
+                tempCopiedUpload = copied
+                uploadFilename = "${safeStem(media.displayName)}.$ext"
+            }
         } else {
-            val pcmFile = File(workDir, "input.f32")
-            val decoded = MediaDecoder.decodeToFloatPcmFile(
+            // Video / trimmed / big WAV: direct PCM_16 WAV (NO slow `.f32` temp file!), then compress to AAC 256k for fast upload!
+            val decodedInfo = MediaDecoder.decodeToPcm16WavDirect(
                 context = appContext,
                 uri = Uri.parse(media.uriString),
-                outputPcmFile = pcmFile,
+                outputWavFile = origWav,
                 trimStartMs = startMs,
                 trimEndMs = endMs
             ) { p ->
-                onStatus("تجهيز الصوت: ${(p * 100).toInt()}%")
+                onProgress(CloudProgressUpdate(0.01f + p * 0.02f, 0, "تجهيز الصوت: ${(p * 100).toInt()}%"))
             }
-            onStatus("تحويل الملف للرفع…")
-            withContext(Dispatchers.IO) {
-                AudioDecodeHelper.writeResampledWav(pcmFile, origWav, decoded.sampleRateHz, decoded.channels, 44100)
-                pcmFile.delete()
+            if (!wantsLossless && decodedInfo.totalFrames > 0L) {
+                onProgress(CloudProgressUpdate(0.035f, 0, "ضغط ذكي للرفع السريع…"))
+                val outM4a = File(workDir, "_upload_fast.m4a")
+                val ok = runCatching {
+                    AacM4aExporter.exportFromWav(origWav, outM4a, bitrateBps = 256_000)
+                }.isSuccess
+                if (ok && outM4a.exists() && outM4a.length() < origWav.length()) {
+                    uploadFile = outM4a
+                    tempCopiedUpload = outM4a
+                    uploadFilename = "${safeStem(media.displayName)}.m4a"
+                } else {
+                    outM4a.delete()
+                    uploadFile = origWav
+                    uploadFilename = "${safeStem(media.displayName)}.wav"
+                }
+            } else {
+                uploadFile = origWav
+                uploadFilename = "${safeStem(media.displayName)}.wav"
             }
-            uploadFile = origWav
-            uploadFilename = "${safeStem(media.displayName)}.wav"
         }
 
         val remoteJobId = try {
-            CloudSeparatorClient.submitJob(cfg, uploadFile, uploadFilename, onStatus)
+            CloudSeparatorClient.submitJob(cfg, uploadFile, uploadFilename, onProgress)
         } finally {
-            // Reclaim ~40 MB immediately after upload finishes or fails!
+            // Reclaim temp upload immediately after upload finishes or fails!
             tempCopiedUpload?.delete()
         }
 
@@ -488,11 +618,11 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             workDirPath = workDir.absolutePath,
             origWavPath = origWav.absolutePath,
             isTrimmed = isTrimmed,
-            startedAtMs = System.currentTimeMillis()
+            startedAtMs = separationState.startedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
         )
         activeJobStore.save(active)
 
-        return finalizeCloudJob(active, cfg, onStatus).also {
+        return finalizeCloudJob(active, cfg, onProgress).also {
             activeJobStore.clear()
         }
     }
@@ -500,7 +630,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun finalizeCloudJob(
         active: ActiveCloudJob,
         cfg: CloudConfig,
-        onStatus: (String) -> Unit
+        onProgress: (CloudProgressUpdate) -> Unit
     ): Pair<StudioProject, Long> {
         val workDir = File(active.workDirPath).apply { mkdirs() }
         val vocWav = File(workDir, "vocals.wav")
@@ -513,10 +643,10 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             jobId = active.jobId,
             workDir = workDir,
             startedAtMs = active.startedAtMs,
-            onStatus = onStatus
+            onProgress = onProgress
         )
 
-        onStatus("فك ضغط المسارات…")
+        onProgress(CloudProgressUpdate(0.92f, 3, "تجهيز المسارات للتشغيل…"))
         var vocMp3: File? = null
         var instMp3: File? = null
         val extraWavs = linkedMapOf<String, String>()
@@ -525,7 +655,10 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             val vDef = async(Dispatchers.IO) {
                 AudioDecodeHelper.ensureWavStem(
                     appContext, res.vocalsFile, vocWav, workDir, "voc_tmp.f32",
-                    keepRawMp3Path = File(workDir, "vocals_src.mp3")
+                    keepRawMp3Path = File(workDir, "vocals_src.mp3"),
+                    onProgress = { p ->
+                        onProgress(CloudProgressUpdate(0.92f + p * 0.06f, 3, "تجهيز الصوت: ${(p * 100).toInt()}%"))
+                    }
                 )
             }
             val iDef = async(Dispatchers.IO) {
@@ -554,7 +687,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val detected = if (active.presetId == CloudPreset.PODCAST.id) {
-            onStatus("تحليل السكاتات تلقائياً…")
+            onProgress(CloudProgressUpdate(0.985f, 3, "تحليل السكاتات تلقائياً…"))
             val podcastCfg = GapDetectorConfig(mode = GapDetectionMode.SPEECH_VIDEO, minGapMs = 800L)
             gapConfig = podcastCfg
             withContext(Dispatchers.IO) {
@@ -579,13 +712,22 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             extraStems = extraWavs,
             mp3VocalsPath = vocMp3?.absolutePath,
             mp3InstPath = instMp3?.absolutePath,
-            extraStemsMp3 = extraMp3s
+            extraStemsMp3 = extraMp3s,
+            remoteJobId = res.jobId,
+            musicalKey = res.musicalKey,
+            bpm = res.bpm
         )
         withContext(Dispatchers.IO) {
             projectStore.save(project)
-            // Warm up tiny peak cache files right away for instant Library thumbs.
-            WaveformExtractor.extractPeaks(vocWav, 240, project.vocPeaksCache())
-            WaveformExtractor.extractPeaks(instWav, 240, project.instPeaksCache())
+        }
+        onProgress(CloudProgressUpdate(0.995f, 3, "فتح الميكسر…"))
+
+        // Warm up peak cache asynchronously so Studio opens instantaneously!
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                WaveformExtractor.extractPeaks(vocWav, 240, project.vocPeaksCache())
+                WaveformExtractor.extractPeaks(instWav, 240, project.instPeaksCache())
+            }
         }
 
         if (!origWav.exists()) {
@@ -699,8 +841,14 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         lastExport = null
         positionMs = 0L
         isPlaying = false
+        loopStartMs = null
+        loopEndMs = null
+        stemLevels = emptyMap()
+        extraStemPeaks = emptyMap()
         mixerState = if (project.isJumpcutOnly) {
             MixerState(vocalsGain = 1f, instrumentalGain = 0f, instrumentalMuted = true)
+        } else if (project.extraStems.isNotEmpty()) {
+            MixerState(stemGains = project.extraStems.keys.associateWith { 1.0f })
         } else {
             MixerState()
         }
@@ -712,22 +860,48 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val origFile = project.originalWavPath?.let { File(it) }
-        val newPlayer = MultiTrackPlayer(origFile, vocFile, instFile)
+        val extraFiles = project.extraStems.mapValues { File(it.value) }.filterValues { it.exists() }
+        val newPlayer = MultiTrackPlayer(
+            initialOriginalWav = origFile,
+            vocalsWav = vocFile,
+            instrumentalWav = instFile,
+            extraStemWavs = extraFiles,
+            appContext = appContext,
+            onAutoPaused = {
+                mainHandler.post {
+                    isPlaying = false
+                    stemLevels = emptyMap()
+                    updateMediaSessionState(false)
+                }
+            }
+        )
         newPlayer.updateMixer(mixerState)
         player = newPlayer
         durationMs = newPlayer.durationMs
+        sampleRateHz = newPlayer.sampleRateHz
+        val subtitle = buildList {
+            add(if (project.isJumpcutOnly) "Auto-Jumpcut" else project.modelId)
+            project.bpm?.let { add("$it BPM") }
+            project.musicalKey?.let { add(it) }
+        }.joinToString(" • ")
+        mediaController.updateMetadata(project.title, subtitle, newPlayer.durationMs)
+        updateMediaSessionState(false)
 
         gapHistory.reset(project.segments)
         syncGapHistory(gapHistory.current, persist = false)
 
         viewModelScope.launch {
-            val (vPeaks, iPeaks) = withContext(Dispatchers.IO) {
+            val (vPeaks, iPeaks, ePeaks) = withContext(Dispatchers.IO) {
                 val vp = WaveformExtractor.extractPeaks(vocFile, 240, project.vocPeaksCache())
                 val ip = if (project.isJumpcutOnly) FloatArray(0) else WaveformExtractor.extractPeaks(instFile, 240, project.instPeaksCache())
-                vp to ip
+                val ep = extraFiles.mapValues { (k, f) ->
+                    WaveformExtractor.extractPeaks(f, 180, f.parentFile?.let { File(it, "${k}_peaks.bin") })
+                }
+                Triple(vp, ip, ep)
             }
             vocalsPeaks = vPeaks
             instrumentalPeaks = iPeaks
+            extraStemPeaks = ePeaks
             projectThumbs = projectThumbs + (project.id to vPeaks)
         }
     }
@@ -748,7 +922,10 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
             activeProject = null
             vocalsPeaks = FloatArray(0)
             instrumentalPeaks = FloatArray(0)
+            extraStemPeaks = emptyMap()
+            stemLevels = emptyMap()
             segments = emptyList()
+            updateMediaSessionState(false)
         }
         viewModelScope.launch(Dispatchers.IO) {
             projectStore.delete(project.id)
@@ -765,26 +942,43 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         if (isPlaying) {
             p.stop()
             isPlaying = false
+            stemLevels = emptyMap()
+            updateMediaSessionState(false)
         } else {
             val start = if (positionMs >= durationMs - 80L) 0L else positionMs
+            val lA = loopStartMs
+            val lB = loopEndMs
+            val hasValidLoop = lA != null && lB != null && lB - lA >= 250L
             val hasCuts = segments.any { it.action == com.naqistudio.app.ml.vad.SegmentAction.CUT }
             isPlaying = true
-            if (skipGapsLive && hasCuts) {
+            updateMediaSessionState(true)
+            if (hasValidLoop) {
+                p.play(
+                    startMs = lA!!,
+                    endMs = lB!!,
+                    loop = true,
+                    onPositionMs = { pos -> mainHandler.post { positionMs = pos } },
+                    onStemLevels = { lvls -> mainHandler.post { stemLevels = lvls } },
+                    onFinished = { mainHandler.post { isPlaying = false; stemLevels = emptyMap(); updateMediaSessionState(false) } }
+                )
+            } else if (skipGapsLive && hasCuts) {
                 val keptRanges = GapRemoverEngine.keptPreviewSegments(segments)
                     .filter { it.endMs > start }
                     .map { maxOf(it.startMs, start) to it.endMs }
-                if (keptRanges.isEmpty()) { isPlaying = false; return }
+                if (keptRanges.isEmpty()) { isPlaying = false; updateMediaSessionState(false); return }
                 p.playSequence(
                     ranges = keptRanges,
-                    onPositionMs = { positionMs = it },
-                    onOriginalMismatch = { snackbarMessage = "جاري محاذاة الأصلي (A/B)…" },
-                    onFinished = { isPlaying = false }
+                    onPositionMs = { pos -> mainHandler.post { positionMs = pos } },
+                    onStemLevels = { lvls -> mainHandler.post { stemLevels = lvls } },
+                    onOriginalMismatch = { mainHandler.post { snackbarMessage = "جاري محاذاة الأصلي (A/B)…" } },
+                    onFinished = { mainHandler.post { isPlaying = false; stemLevels = emptyMap(); updateMediaSessionState(false) } }
                 )
             } else {
                 p.play(
                     startMs = start,
-                    onPositionMs = { positionMs = it },
-                    onFinished = { isPlaying = false }
+                    onPositionMs = { pos -> mainHandler.post { positionMs = pos } },
+                    onStemLevels = { lvls -> mainHandler.post { stemLevels = lvls } },
+                    onFinished = { mainHandler.post { isPlaying = false; stemLevels = emptyMap(); updateMediaSessionState(false) } }
                 )
             }
         }
@@ -806,6 +1000,214 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleMastering(enabled: Boolean) {
         masteringEnabled = enabled
+    }
+
+    fun updateMasterTarget(target: MasterTarget) {
+        masterTarget = target
+    }
+
+    fun updateEqSettings(eq: EqSettings) {
+        eqSettings = eq
+    }
+
+    fun toggleAutoDuck(enabled: Boolean) {
+        autoDuckEnabled = enabled
+    }
+
+    fun setLoopA() {
+        loopStartMs = positionMs.coerceIn(0L, durationMs)
+        if (loopEndMs != null && loopEndMs!! <= loopStartMs!!) loopEndMs = null
+        snackbarMessage = "بداية التكرار (A): ${loopStartMs!! / 1000}s"
+    }
+
+    fun setLoopB() {
+        val a = loopStartMs ?: 0L
+        if (positionMs > a + 250L) {
+            loopStartMs = a
+            loopEndMs = positionMs.coerceIn(a + 250L, durationMs)
+            snackbarMessage = "تم تفعيل A-B Loop (${a / 1000}s → ${loopEndMs!! / 1000}s)"
+        }
+    }
+
+    fun clearLoop() {
+        loopStartMs = null
+        loopEndMs = null
+    }
+
+    fun applyExportProfile(profile: ExportProfile) {
+        masteringEnabled = profile.enableMastering
+        masterTarget = profile.masterTarget
+        eqSettings = profile.eqSettings
+        autoDuckEnabled = profile.enableAutoDuck
+        if (profile.muteVocalsForKaraoke) {
+            updateMixer(mixerState.copy(vocalsMuted = true, instrumentalMuted = false, abCompareOriginal = false))
+        }
+        exportAudio(profile.formatId)
+    }
+
+    fun toggleProjectSelection(projectId: String) {
+        selectedProjectIds = if (projectId in selectedProjectIds) {
+            selectedProjectIds - projectId
+        } else {
+            selectedProjectIds + projectId
+        }
+    }
+
+    fun clearProjectSelection() {
+        selectedProjectIds = emptySet()
+    }
+
+    fun deleteSelectedProjects() {
+        val targets = savedProjects.filter { it.id in selectedProjectIds }
+        if (targets.isEmpty()) return
+        targets.forEach { deleteProject(it) }
+        selectedProjectIds = emptySet()
+    }
+
+    fun compactProjectStorage(project: StudioProject) {
+        viewModelScope.launch {
+            val freed = withContext(Dispatchers.IO) {
+                var bytes = 0L
+                val dir = project.projectDir()
+                if (dir != null && dir.exists()) {
+                    val orig = File(dir, "original.wav")
+                    if (orig.exists() && !project.isJumpcutOnly) {
+                        bytes += orig.length()
+                        orig.delete()
+                        projectStore.save(project.copy(originalWavPath = null))
+                    }
+                    dir.listFiles { f -> f.name.endsWith(".tmp") || f.name.endsWith(".f32") }?.forEach {
+                        bytes += it.length()
+                        it.delete()
+                    }
+                }
+                bytes
+            }
+            if (activeProject?.id == project.id && !project.isJumpcutOnly) {
+                activeProject = activeProject?.copy(originalWavPath = null)
+                player?.setOriginalWav(null)
+            }
+            refreshProjectsAndStorage()
+            snackbarMessage = if (freed > 0L) "تم توفير ${AudioGainUtils.formatSizeMb(freed)}" else "المشروع مضغوط بالفعل"
+        }
+    }
+
+    fun exportSelectedAsZip() {
+        val targets = savedProjects.filter { it.id in selectedProjectIds }
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            snackbarMessage = "جاري تجهيز ملف ZIP…"
+            runCatching {
+                val outZip = File(appContext.cacheDir, "exports/Naqi_Batch_${System.currentTimeMillis() / 1000}.zip")
+                outZip.parentFile?.mkdirs()
+                withContext(Dispatchers.IO) {
+                    java.util.zip.ZipOutputStream(java.io.BufferedOutputStream(outZip.outputStream(), 128 * 1024)).use { zos ->
+                        val buf = ByteArray(128 * 1024)
+                        for (proj in targets) {
+                            val folder = safeStem(proj.title)
+                            val rawFiles = listOfNotNull(
+                                proj.mp3VocalsPath?.let { File(it) }?.takeIf { it.exists() }?.let { "${folder}/vocals.${it.extension}" to it },
+                                proj.mp3InstPath?.let { File(it) }?.takeIf { it.exists() }?.let { "${folder}/instrumental.${it.extension}" to it }
+                            )
+                            val fallbackFiles = if (rawFiles.isEmpty()) {
+                                listOfNotNull(
+                                    File(proj.vocalsWavPath).takeIf { it.exists() }?.let { "${folder}/vocals.wav" to it },
+                                    File(proj.instrumentalWavPath).takeIf { it.exists() }?.let { "${folder}/instrumental.wav" to it }
+                                )
+                            } else rawFiles
+                            for ((entryName, file) in fallbackFiles) {
+                                zos.putNextEntry(java.util.zip.ZipEntry(entryName))
+                                file.inputStream().use { fis ->
+                                    while (true) {
+                                        val r = fis.read(buf)
+                                        if (r <= 0) break
+                                        zos.write(buf, 0, r)
+                                    }
+                                }
+                                zos.closeEntry()
+                            }
+                        }
+                    }
+                }
+                PublicExporter.saveToDownloads(appContext, outZip, outZip.name, "application/zip").also { outZip.delete() }
+            }.onSuccess { res ->
+                lastExport = res
+                selectedProjectIds = emptySet()
+                snackbarMessage = "تم حفظ ${targets.size} مشاريع في ${res.displayPath}"
+            }.onFailure { err ->
+                snackbarMessage = "فشل ZIP: ${err.localizedMessage}"
+            }
+        }
+    }
+
+    fun resizeSegmentEdge(index: Int, moveStart: Boolean, newMs: Long, recordUndo: Boolean = true) {
+        syncGapHistory(gapHistory.resizeSegmentEdge(index, moveStart, newMs, minSegmentMs = 180L, recordUndo = recordUndo))
+    }
+
+    fun transcribeActiveProject(language: String = "auto") {
+        val proj = activeProject ?: return
+        val cfg = cloudConfig
+        if (!cfg.isConfigured || cfg.apiToken.isBlank()) {
+            snackbarMessage = "اربط سيرفر Kaggle أولاً لتفريغ الكلمات"
+            return
+        }
+        val vocSrc = proj.mp3VocalsPath?.let(::File)?.takeIf { it.exists() }
+            ?: File(proj.vocalsWavPath).takeIf { it.exists() }
+            ?: return
+        isTranscribing = true
+        exportMessage = "جاري تفريغ الكلمات بالذكاء الاصطناعي (Whisper)…"
+        viewModelScope.launch {
+            runCatching {
+                val uploadFile = if (vocSrc.extension.equals("wav", ignoreCase = true) && vocSrc.length() > 14 * 1048576L) {
+                    val tmpM4a = File(appContext.cacheDir, "_tr_voc.m4a")
+                    AacM4aExporter.exportFromWav(vocSrc, tmpM4a, bitrateBps = 128_000)
+                    tmpM4a
+                } else {
+                    vocSrc
+                }
+                val (lang, srt) = CloudSeparatorClient.transcribeVocals(cfg.serverUrl, cfg.apiToken, uploadFile, language)
+                if (uploadFile !== vocSrc) uploadFile.delete()
+                lang to srt
+            }.onSuccess { (lang, srt) ->
+                if (srt.isBlank()) {
+                    exportMessage = "لم يتم اكتشاف كلام واضح"
+                    snackbarMessage = exportMessage
+                } else {
+                    val updated = proj.copy(transcriptSrt = srt, updatedAtEpochMs = System.currentTimeMillis())
+                    activeProject = updated
+                    withContext(Dispatchers.IO) { projectStore.save(updated) }
+                    exportMessage = "تم التفريغ ($lang)"
+                    snackbarMessage = "تم استخراج الكلمات بنجاح"
+                }
+            }.onFailure { err ->
+                exportMessage = "فشل التفريغ: ${err.localizedMessage}"
+                snackbarMessage = exportMessage
+            }
+            isTranscribing = false
+        }
+    }
+
+    fun exportTranscriptSrt() {
+        val proj = activeProject ?: return
+        val srt = proj.transcriptSrt?.takeIf { it.isNotBlank() } ?: return
+        isStudioBusy = true
+        viewModelScope.launch {
+            runCatching {
+                val tmp = File(appContext.cacheDir, "exports/${safeStem(proj.title)}.srt")
+                tmp.parentFile?.mkdirs()
+                tmp.writeText(srt, Charsets.UTF_8)
+                PublicExporter.saveToDownloads(appContext, tmp, "${safeStem(proj.title)}.srt", "application/x-subrip")
+                    .also { tmp.delete() }
+            }.onSuccess { res ->
+                lastExport = res
+                exportMessage = "تم حفظ ملف الترجمة في ${res.displayPath}"
+                snackbarMessage = "تم حفظ ملف SRT"
+            }.onFailure { err ->
+                exportMessage = "فشل حفظ SRT: ${err.localizedMessage}"
+                snackbarMessage = exportMessage
+            }
+            isStudioBusy = false
+        }
     }
 
     fun toggleSkipGapsLive() {
@@ -887,10 +1289,11 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         isPlaying = true
         p.playSequence(
             ranges = gapRanges,
-            onPositionMs = { positionMs = it },
-            onRangeChanged = { idx, s, e -> exportMessage = "فراغ ${idx + 1}/${gapRanges.size}: ${s / 1000}s → ${e / 1000}s" },
-            onOriginalMismatch = { snackbarMessage = "جاري محاذاة الأصلي (A/B)…" },
-            onFinished = { isPlaying = false }
+            onPositionMs = { pos -> mainHandler.post { positionMs = pos } },
+            onRangeChanged = { idx, s, e -> mainHandler.post { exportMessage = "فراغ ${idx + 1}/${gapRanges.size}: ${s / 1000}s → ${e / 1000}s" } },
+            onStemLevels = { lvls -> mainHandler.post { stemLevels = lvls } },
+            onOriginalMismatch = { mainHandler.post { snackbarMessage = "جاري محاذاة الأصلي (A/B)…" } },
+            onFinished = { mainHandler.post { isPlaying = false; stemLevels = emptyMap() } }
         )
     }
 
@@ -902,10 +1305,11 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
         exportMessage = "معاينة بعد القص…"
         p.playSequence(
             ranges = keptRanges,
-            onPositionMs = { positionMs = it },
+            onPositionMs = { pos -> mainHandler.post { positionMs = pos } },
             onRangeChanged = { _, _, _ -> },
-            onOriginalMismatch = { snackbarMessage = "جاري محاذاة الأصلي (A/B)…" },
-            onFinished = { isPlaying = false; exportMessage = "انتهت المعاينة" }
+            onStemLevels = { lvls -> mainHandler.post { stemLevels = lvls } },
+            onOriginalMismatch = { mainHandler.post { snackbarMessage = "جاري محاذاة الأصلي (A/B)…" } },
+            onFinished = { mainHandler.post { isPlaying = false; stemLevels = emptyMap(); exportMessage = "انتهت المعاينة" } }
         )
     }
 
@@ -956,7 +1360,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 val tmpWav = File(tmpDir, "${stem}_$stemKey.wav")
                 withContext(Dispatchers.IO) {
                     GapRemoverEngine.renderWavWithSegments(File(wavPath), tmpWav, segs, gapConfig.crossfadeMs, gapConfig.speedUpFactor)
-                    if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
+                    applyPostMixMasterIfNeeded(tmpWav)
                 }
                 PublicExporter.saveToDownloads(appContext, tmpWav, "${stem}_$stemKey.wav", "audio/wav").also { tmpWav.delete() }
             }.onSuccess { res ->
@@ -968,6 +1372,94 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 snackbarMessage = exportMessage
             }
             isStudioBusy = false
+        }
+    }
+
+    private fun renderActiveMixToWav(
+        proj: StudioProject,
+        outWav: File,
+        segs: List<KeepSegment>,
+        outputFormat: WavWriter.Format = WavWriter.Format.PCM_16,
+        speedFactor: Float = gapConfig.speedUpFactor
+    ) {
+        if (proj.extraStems.isNotEmpty() && mixerState.usesExtraStemMix(true)) {
+            val stemList = buildList {
+                add(File(proj.vocalsWavPath) to mixerState.effectiveVocalsGain())
+                for ((k, p) in proj.extraStems) {
+                    add(File(p) to mixerState.effectiveStemGain(k))
+                }
+            }
+            GapRemoverEngine.renderSynchronizedMultiStemMix(
+                stems = stemList,
+                outputMixWav = outWav,
+                segments = segs,
+                crossfadeMs = gapConfig.crossfadeMs,
+                speedUpFactor = speedFactor,
+                outputFormat = outputFormat
+            )
+        } else {
+            val instSource = if (autoDuckEnabled && !proj.isJumpcutOnly) {
+                val ducked = File(outWav.parentFile, "_ducked_inst.wav")
+                GapRemoverEngine.applyAutoDuckingWav(File(proj.vocalsWavPath), File(proj.instrumentalWavPath), ducked)
+            } else {
+                File(proj.instrumentalWavPath)
+            }
+            GapRemoverEngine.renderSynchronizedMix(
+                File(proj.vocalsWavPath), instSource, outWav, segs,
+                mixerState.effectiveVocalsGain(), mixerState.effectiveInstrumentalGain(),
+                gapConfig.crossfadeMs, speedFactor,
+                outputFormat = outputFormat
+            )
+            if (instSource.name == "_ducked_inst.wav") instSource.delete()
+        }
+    }
+
+    private fun applyPostMixMasterIfNeeded(wavFile: File) {
+        if (masteringEnabled || !eqSettings.isFlat) {
+            GapRemoverEngine.applyMasteringToWavInPlace(
+                wavFile = wavFile,
+                targetRmsDb = masterTarget.targetLufs,
+                eqSettings = eqSettings
+            )
+        }
+    }
+
+    private suspend fun applySonicToWav(
+        wavFile: File,
+        tmpDir: File,
+        targetFmt: WavWriter.Format
+    ) {
+        val pcm16In = if (targetFmt == WavWriter.Format.PCM_16) {
+            wavFile
+        } else {
+            val conv = File(tmpDir, "_sonic_p16.wav")
+            withContext(Dispatchers.IO) {
+                GapRemoverEngine.renderWavWithSegments(
+                    wavFile, conv, listOf(KeepSegment(0L, AudioGainUtils.readWavHeader(wavFile).durationMs)),
+                    crossfadeMs = 0L, applyHeadroom = false, outputFormat = WavWriter.Format.PCM_16
+                )
+            }
+            conv
+        }
+        val rawM4a = File(tmpDir, "_pt_in.m4a")
+        val ptM4a = File(tmpDir, "_pt_out.m4a")
+        val ptPcm16 = File(tmpDir, "_pt_p16.wav")
+        AacM4aExporter.exportFromWav(pcm16In, rawM4a, bitrateBps = 320_000)
+        VideoSegmentCutter.exportPitchTempoM4a(appContext, rawM4a, ptM4a, mixerState.tempo, mixerState.pitch)
+        MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.fromFile(ptM4a), ptPcm16)
+        rawM4a.delete(); ptM4a.delete()
+        if (pcm16In !== wavFile) pcm16In.delete()
+        if (targetFmt == WavWriter.Format.PCM_16) {
+            wavFile.delete()
+            if (!ptPcm16.renameTo(wavFile)) { ptPcm16.copyTo(wavFile, overwrite = true); ptPcm16.delete() }
+        } else {
+            withContext(Dispatchers.IO) {
+                GapRemoverEngine.renderWavWithSegments(
+                    ptPcm16, wavFile, listOf(KeepSegment(0L, AudioGainUtils.readWavHeader(ptPcm16).durationMs)),
+                    crossfadeMs = 0L, applyHeadroom = false, outputFormat = targetFmt
+                )
+            }
+            ptPcm16.delete()
         }
     }
 
@@ -996,21 +1488,11 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         val tmpWav = File(tmpDir, "${stem}_$suffix")
                         withContext(Dispatchers.IO) {
-                            GapRemoverEngine.renderSynchronizedMix(
-                                File(proj.vocalsWavPath), File(proj.instrumentalWavPath), tmpWav, segs,
-                                mixerState.effectiveVocalsGain(), mixerState.effectiveInstrumentalGain(),
-                                gapConfig.crossfadeMs, gapConfig.speedUpFactor,
-                                outputFormat = wavFmt
-                            )
-                            if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
+                            renderActiveMixToWav(proj, tmpWav, segs, wavFmt)
+                            applyPostMixMasterIfNeeded(tmpWav)
                         }
-                        if (needsSonic && wavFmt == WavWriter.Format.PCM_16) {
-                            val rawM4a = File(tmpDir, "_pt_in.m4a")
-                            val ptM4a = File(tmpDir, "_pt_out.m4a")
-                            AacM4aExporter.exportFromWav(tmpWav, rawM4a, bitrateBps = 320_000)
-                            VideoSegmentCutter.exportPitchTempoM4a(appContext, rawM4a, ptM4a, mixerState.tempo, mixerState.pitch)
-                            MediaDecoder.decodeToPcm16WavDirect(appContext, Uri.fromFile(ptM4a), tmpWav)
-                            rawM4a.delete(); ptM4a.delete()
+                        if (needsSonic) {
+                            applySonicToWav(tmpWav, tmpDir, wavFmt)
                         }
                         PublicExporter.saveToDownloads(appContext, tmpWav, "${stem}_$suffix", "audio/wav").also { tmpWav.delete() }
                     }
@@ -1025,12 +1507,8 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                         val rawM4a = File(tmpDir, "_raw_mix.m4a")
                         val finalM4a = File(tmpDir, "${stem}_mix_$tag.m4a")
                         withContext(Dispatchers.IO) {
-                            GapRemoverEngine.renderSynchronizedMix(
-                                File(proj.vocalsWavPath), File(proj.instrumentalWavPath), tmpWav, segs,
-                                mixerState.effectiveVocalsGain(), mixerState.effectiveInstrumentalGain(),
-                                gapConfig.crossfadeMs, gapConfig.speedUpFactor
-                            )
-                            if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
+                            renderActiveMixToWav(proj, tmpWav, segs, WavWriter.Format.PCM_16)
+                            applyPostMixMasterIfNeeded(tmpWav)
                         }
                         AacM4aExporter.exportFromWav(tmpWav, rawM4a, bitrateBps = bps)
                         tmpWav.delete()
@@ -1038,30 +1516,36 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                             VideoSegmentCutter.exportPitchTempoM4a(appContext, rawM4a, finalM4a, mixerState.tempo, mixerState.pitch)
                             rawM4a.delete()
                         } else {
-                            rawM4a.renameTo(finalM4a)
+                            if (finalM4a.exists()) finalM4a.delete()
+                            if (!rawM4a.renameTo(finalM4a)) { rawM4a.copyTo(finalM4a, overwrite = true); rawM4a.delete() }
                         }
                         PublicExporter.saveToDownloads(appContext, finalM4a, "${stem}_mix_$tag.m4a", "audio/mp4").also { finalM4a.delete() }
                     }
-                    "mix_ogg" -> {
-                        val tmpWav = File(tmpDir, "_tmp_ogg.wav")
-                        val finalOgg = File(tmpDir, "${stem}_mix.ogg")
-                        withContext(Dispatchers.IO) {
-                            GapRemoverEngine.renderSynchronizedMix(
-                                File(proj.vocalsWavPath), File(proj.instrumentalWavPath), tmpWav, segs,
-                                mixerState.effectiveVocalsGain(), mixerState.effectiveInstrumentalGain(),
-                                gapConfig.crossfadeMs, gapConfig.speedUpFactor
-                            )
-                            if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
+                    "mix_ogg", "mix_ogg_96", "mix_ogg_128", "mix_ogg_192" -> {
+                        val bps = when (format) {
+                            "mix_ogg_96" -> 96_000
+                            "mix_ogg_192" -> 192_000
+                            else -> 128_000
                         }
-                        OggOpusExporter.exportFromWav(tmpWav, finalOgg, bitrateBps = 128_000)
+                        val tag = "${bps / 1000}k"
+                        val tmpWav = File(tmpDir, "_tmp_ogg.wav")
+                        val finalOgg = File(tmpDir, "${stem}_mix_$tag.ogg")
+                        withContext(Dispatchers.IO) {
+                            renderActiveMixToWav(proj, tmpWav, segs, WavWriter.Format.PCM_16)
+                            applyPostMixMasterIfNeeded(tmpWav)
+                        }
+                        if (needsSonic) {
+                            applySonicToWav(tmpWav, tmpDir, WavWriter.Format.PCM_16)
+                        }
+                        OggOpusExporter.exportFromWav(tmpWav, finalOgg, bitrateBps = bps)
                         tmpWav.delete()
-                        PublicExporter.saveToDownloads(appContext, finalOgg, "${stem}_mix.ogg", "audio/ogg").also { finalOgg.delete() }
+                        PublicExporter.saveToDownloads(appContext, finalOgg, "${stem}_mix_$tag.ogg", "audio/ogg").also { finalOgg.delete() }
                     }
                     "vocals_wav" -> {
                         val tmpWav = File(tmpDir, "${stem}_vocals.wav")
                         withContext(Dispatchers.IO) {
                             GapRemoverEngine.renderWavWithSegments(File(proj.vocalsWavPath), tmpWav, segs, gapConfig.crossfadeMs, gapConfig.speedUpFactor)
-                            if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
+                            applyPostMixMasterIfNeeded(tmpWav)
                         }
                         PublicExporter.saveToDownloads(appContext, tmpWav, "${stem}_vocals.wav", "audio/wav").also { tmpWav.delete() }
                     }
@@ -1069,7 +1553,7 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                         val tmpWav = File(tmpDir, "${stem}_instrumental.wav")
                         withContext(Dispatchers.IO) {
                             GapRemoverEngine.renderWavWithSegments(File(proj.instrumentalWavPath), tmpWav, segs, gapConfig.crossfadeMs, gapConfig.speedUpFactor)
-                            if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
+                            applyPostMixMasterIfNeeded(tmpWav)
                         }
                         PublicExporter.saveToDownloads(appContext, tmpWav, "${stem}_instrumental.wav", "audio/wav").also { tmpWav.delete() }
                     }
@@ -1104,12 +1588,8 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                 val finalMp4 = File(tmpDir, "${stem}_out.mp4")
 
                 withContext(Dispatchers.IO) {
-                    GapRemoverEngine.renderSynchronizedMix(
-                        File(proj.vocalsWavPath), File(proj.instrumentalWavPath), tmpWav, fullMuteOnlySegs,
-                        mixerState.effectiveVocalsGain(), mixerState.effectiveInstrumentalGain(),
-                        gapConfig.crossfadeMs
-                    )
-                    if (masteringEnabled) GapRemoverEngine.applyMasteringToWavInPlace(tmpWav)
+                    renderActiveMixToWav(proj, tmpWav, fullMuteOnlySegs, WavWriter.Format.PCM_16, speedFactor = 1.0f)
+                    applyPostMixMasterIfNeeded(tmpWav)
                 }
                 AacM4aExporter.exportFromWav(tmpWav, tmpM4a)
                 VideoAudioReplacer.replaceAudioStreamCopy(appContext, Uri.parse(proj.sourceUri), tmpM4a, muxedFullMp4)
@@ -1124,7 +1604,8 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
                         speedUpFactor = gapConfig.speedUpFactor,
                         outputMp4 = finalMp4,
                         pitch = mixerState.pitch,
-                        tempo = mixerState.tempo
+                        tempo = mixerState.tempo,
+                        onProgress = { pct -> exportMessage = "تصدير الفيديو: $pct%" }
                     )
                     muxedFullMp4.delete()
                     finalMp4

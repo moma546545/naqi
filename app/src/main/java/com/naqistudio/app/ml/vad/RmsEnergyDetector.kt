@@ -74,15 +74,34 @@ object RmsEnergyDetector {
         val active = BooleanArray(vocalsDb.size)
         var inVoice = false
         val hasInst = config.useDualStemRatio && instDb != null && instDb.isNotEmpty()
+        // Adaptive instrumental floor based on track's 90th percentile (avoids fixed -45 dB bias).
+        val adaptiveInstFloorDb = if (hasInst) {
+            val sorted = instDb!!.copyOf().apply { sort() }
+            val p90 = sorted[(sorted.size * 9 / 10).coerceIn(0, sorted.lastIndex)]
+            (p90 - 26f).coerceIn(-55f, -30f)
+        } else {
+            -45f
+        }
+        val hangoverFrames = maxOf(0, (140 / frameMs.coerceAtLeast(1)))
+        var hangoverLeft = 0
         for (i in vocalsDb.indices) {
             val vDb = vocalsDb[i]
             val baseVoice = if (inVoice) vDb >= config.closeDb else vDb >= config.openDb
-            val ratioPass = if (hasInst && i < instDb!!.size && instDb[i] > -45f) {
+            val ratioPass = if (hasInst && i < instDb!!.size && instDb[i] > adaptiveInstFloorDb) {
                 (vDb - instDb[i]) >= config.vocalOverInstMinDb
             } else {
                 true
             }
-            inVoice = baseVoice && ratioPass
+            val rawSpeech = baseVoice && ratioPass
+            if (rawSpeech) {
+                inVoice = true
+                hangoverLeft = hangoverFrames
+            } else if (hangoverLeft > 0) {
+                hangoverLeft--
+                inVoice = true
+            } else {
+                inVoice = false
+            }
             active[i] = inVoice
         }
 

@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
@@ -15,6 +16,7 @@ import androidx.core.content.ContextCompat
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
@@ -32,9 +34,8 @@ import com.naqistudio.app.ml.vad.GapRemoverEngine
 import java.io.File
 
 /**
- * Watches an active cloud separation job via `ActiveJobStore` so even if the user closes
- * or minimizes Naqi Studio during GPU separation, the project is downloaded, decoded, saved,
- * and announced with a tap-to-open notification.
+ * Watches an active cloud separation job via `ActiveJobStore` as a **dataSync Foreground Service**
+ * (Android 14+/16 & MediaTek battery-manager safe!) with a live progress notification and Cancel action.
  */
 class JobWatchWorker(
     appContext: Context,
@@ -47,10 +48,14 @@ class JobWatchWorker(
         val cfg = CloudConfigStore(applicationContext).load()
         if (!cfg.isConfigured || cfg.apiToken.isBlank()) return Result.failure()
 
+        ensureChannel()
+        runCatching { setForeground(createForegroundInfo(active.title, 28, "جاري المتابعة في الخلفية…")) }
+
         val workDir = File(active.workDirPath).apply { mkdirs() }
         val vocWav = File(workDir, "vocals.wav")
         val instWav = File(workDir, "instrumental.wav")
         val origWav = File(active.origWavPath)
+        var lastNotifMs = 0L
 
         return try {
             val res = CloudSeparatorClient.pollAndDownloadJob(
@@ -59,12 +64,23 @@ class JobWatchWorker(
                 jobId = active.jobId,
                 workDir = workDir,
                 startedAtMs = active.startedAtMs
-            )
+            ) { upd ->
+                val now = System.currentTimeMillis()
+                if (now - lastNotifMs >= 1500L) {
+                    lastNotifMs = now
+                    val pct = (upd.progress * 100f).toInt().coerceIn(0, 99)
+                    runCatching {
+                        setForegroundAsync(createForegroundInfo(active.title, pct, upd.statusText))
+                    }
+                }
+            }
 
             // Guard against race if foreground Activity already finalized this exact job.
             if (jobStore.load()?.jobId != active.jobId) {
                 return Result.success()
             }
+
+            runCatching { setForeground(createForegroundInfo(active.title, 94, "تجهيز المسارات…")) }
 
             val vocMp3 = AudioDecodeHelper.ensureWavStem(
                 applicationContext, res.vocalsFile, vocWav, workDir, "voc_w.f32",
@@ -118,6 +134,7 @@ class JobWatchWorker(
                 title = active.title,
                 sourceUri = active.sourceUri,
                 hasVideoTrack = active.hasVideoTrack && !active.isTrimmed,
+                wasTrimmedVideo = active.hasVideoTrack && active.isTrimmed,
                 modelId = active.modelId,
                 presetId = active.presetId,
                 vocalsWavPath = vocWav.absolutePath,
@@ -138,15 +155,51 @@ class JobWatchWorker(
         }
     }
 
+    private fun ensureChannel() {
+        val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(CHANNEL_ID, "مهام الفصل", NotificationManager.IMPORTANCE_LOW)
+        manager.createNotificationChannel(channel)
+        val doneChannel = NotificationChannel(DONE_CHANNEL_ID, "اكتمال الفصل", NotificationManager.IMPORTANCE_DEFAULT)
+        manager.createNotificationChannel(doneChannel)
+    }
+
+    private fun createForegroundInfo(title: String, progressPct: Int, statusText: String): ForegroundInfo {
+        val cancelIntent = WorkManager.getInstance(applicationContext).createCancelPendingIntent(id)
+        val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            applicationContext,
+            PROGRESS_NOTIF_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notif = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_naqi)
+            .setContentTitle("نقي • $title ($progressPct%)")
+            .setContentText(statusText)
+            .setProgress(100, progressPct, false)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openPending)
+            .addAction(0, "إلغاء", cancelIntent)
+            .build()
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(PROGRESS_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(PROGRESS_NOTIF_ID, notif)
+        }
+    }
+
     private fun postDoneNotification(projectId: String, title: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             return
         }
-        val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channel = NotificationChannel(CHANNEL_ID, "مهام الفصل", NotificationManager.IMPORTANCE_DEFAULT)
-        manager.createNotificationChannel(channel)
+        ensureChannel()
 
         val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -159,7 +212,7 @@ class JobWatchWorker(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+        val notification = NotificationCompat.Builder(applicationContext, DONE_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_naqi)
             .setContentTitle("تم فصل «$title»")
             .setContentText("اضغط لفتح المشروع في الاستوديو")
@@ -173,7 +226,9 @@ class JobWatchWorker(
     companion object {
         const val UNIQUE_WORK_NAME = "naqi_active_cloud_job"
         const val EXTRA_OPEN_PROJECT_ID = "extra_open_project_id"
-        private const val CHANNEL_ID = "naqi_cloud_jobs"
+        private const val CHANNEL_ID = "naqi_cloud_progress"
+        private const val DONE_CHANNEL_ID = "naqi_cloud_jobs"
+        private const val PROGRESS_NOTIF_ID = 4101
 
         fun enqueue(context: Context) {
             val req = OneTimeWorkRequestBuilder<JobWatchWorker>()

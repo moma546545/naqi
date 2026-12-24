@@ -1,3 +1,10 @@
 <resources>
     <string name="app_name">نقي ستوديو</string>
+    <string name="notif_channel_progress">تقدم الفصل السحابي</string>
+    <string name="notif_channel_done">اكتمال الفصل</string>
+    <string name="notif_channel_media">التشغيل الحالي</string>
+    <string name="action_play">تشغيل</string>
+    <string name="action_pause">إيقاف مؤقت</string>
+    <string name="action_stop">إيقاف</string>
+    <string name="action_cancel">إلغاء</string>
 </resources>

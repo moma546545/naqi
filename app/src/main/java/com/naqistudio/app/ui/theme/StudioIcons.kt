@@ -1,10 +1,7 @@
 package com.naqistudio.app.ui.theme
 
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
@@ -63,39 +60,38 @@ fun PatchWaveformGlyph(
 }
 
 /**
- * Animated 3-bar mini VU indicator dancing subtly inside each active stem lane while playing.
+ * Real-time 3-bar mini VU meter driven by actual per-stem RMS amplitude from `MultiTrackPlayer`.
  */
 @Composable
 fun StemVuMeter(
     isPlaying: Boolean,
     muted: Boolean,
     color: Color,
+    level: Float = 0f,
     modifier: Modifier = Modifier
 ) {
-    val inf = rememberInfiniteTransition(label = "vu")
-    val b1 by inf.animateFloat(
-        initialValue = 0.25f, targetValue = 0.95f,
-        animationSpec = infiniteRepeatable(tween(420, easing = LinearEasing), RepeatMode.Reverse),
-        label = "b1"
+    val activeLevel = if (isPlaying && !muted) level.coerceIn(0f, 1f) else 0f
+    val smooth by animateFloatAsState(
+        targetValue = activeLevel,
+        animationSpec = tween(durationMillis = 70, easing = LinearEasing),
+        label = "vuSmooth"
     )
-    val b2 by inf.animateFloat(
-        initialValue = 0.85f, targetValue = 0.25f,
-        animationSpec = infiniteRepeatable(tween(340, easing = LinearEasing), RepeatMode.Reverse),
-        label = "b2"
-    )
-    val b3 by inf.animateFloat(
-        initialValue = 0.35f, targetValue = 0.90f,
-        animationSpec = infiniteRepeatable(tween(480, easing = LinearEasing), RepeatMode.Reverse),
-        label = "b3"
-    )
-    val vals = if (isPlaying && !muted) floatArrayOf(b1, b2, b3) else floatArrayOf(0.32f, 0.55f, 0.38f)
+    val bars = if (isPlaying && !muted) {
+        floatArrayOf(
+            (smooth * 0.85f).coerceIn(0.08f, 1f),
+            (smooth * 1.15f).coerceIn(0.10f, 1f),
+            (smooth * 0.68f).coerceIn(0.08f, 1f)
+        )
+    } else {
+        floatArrayOf(0.24f, 0.42f, 0.28f)
+    }
 
     Row(
         modifier = modifier.height(12.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.Bottom
     ) {
-        vals.forEach { frac ->
+        bars.forEach { frac ->
             Canvas(modifier = Modifier.width(2.5.dp).height(12.dp)) {
                 val barH = size.height * frac
                 drawRoundRect(

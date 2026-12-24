@@ -3,6 +3,7 @@ package com.naqistudio.app.ui.home
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -79,6 +80,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -144,7 +146,10 @@ data class BatchQueueItem(
 data class SeparationUiState(
     val isRunning: Boolean = false,
     val statusText: String = "",
-    val progress: Float = 0f
+    val progress: Float = 0f,
+    val phaseIndex: Int = 0,
+    val etaSeconds: Int? = null,
+    val startedAtMs: Long = 0L
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -205,6 +210,9 @@ fun MainScreen(
                     project = vm.activeProject,
                     vocalsPeaks = vm.vocalsPeaks,
                     instrumentalPeaks = vm.instrumentalPeaks,
+                    extraStemPeaks = vm.extraStemPeaks,
+                    stemLevels = vm.stemLevels,
+                    sampleRateHz = vm.sampleRateHz,
                     durationMs = vm.durationMs,
                     positionMs = vm.positionMs,
                     isPlaying = vm.isPlaying,
@@ -213,6 +221,12 @@ fun MainScreen(
                     segments = vm.segments,
                     gapConfig = vm.gapConfig,
                     masteringEnabled = vm.masteringEnabled,
+                    masterTarget = vm.masterTarget,
+                    eqSettings = vm.eqSettings,
+                    autoDuckEnabled = vm.autoDuckEnabled,
+                    isTranscribing = vm.isTranscribing,
+                    loopStartMs = vm.loopStartMs,
+                    loopEndMs = vm.loopEndMs,
                     canUndo = vm.canUndo,
                     canRedo = vm.canRedo,
                     exportMessage = vm.exportMessage,
@@ -226,6 +240,16 @@ fun MainScreen(
                     onMixerChange = vm::updateMixer,
                     onGapConfigChange = vm::updateGapConfig,
                     onMasteringToggle = vm::toggleMastering,
+                    onMasterTargetChange = vm::updateMasterTarget,
+                    onEqChange = vm::updateEqSettings,
+                    onAutoDuckToggle = vm::toggleAutoDuck,
+                    onResizeSegmentEdge = vm::resizeSegmentEdge,
+                    onTranscribe = vm::transcribeActiveProject,
+                    onExportSrt = vm::exportTranscriptSrt,
+                    onSetLoopA = vm::setLoopA,
+                    onSetLoopB = vm::setLoopB,
+                    onClearLoop = vm::clearLoop,
+                    onApplyExportProfile = vm::applyExportProfile,
                     onAnalyzeGaps = vm::analyzeGaps,
                     onTapSegmentIndex = vm::toggleSegment,
                     onUndo = vm::undoGapEdit,
@@ -314,7 +338,13 @@ private fun LibraryHomeScreen(
             else -> true
         }
         val q = vm.searchQuery.trim()
-        matchesType && (q.isEmpty() || p.title.contains(q, ignoreCase = true))
+        val matchesQuery = q.isEmpty() ||
+            p.title.contains(q, ignoreCase = true) ||
+            p.modelId.contains(q, ignoreCase = true) ||
+            p.presetId.contains(q, ignoreCase = true) ||
+            (p.musicalKey?.contains(q, ignoreCase = true) == true) ||
+            (p.bpm?.toString()?.contains(q) == true)
+        matchesType && matchesQuery
     }
 
     Box(modifier = Modifier.fillMaxSize().background(StageBlack)) {
@@ -415,6 +445,47 @@ private fun LibraryHomeScreen(
                 }
                 if (totalBytes > 0L) {
                     Text(AudioGainUtils.formatSizeMb(totalBytes), style = MonoReadoutStyle, modifier = Modifier.padding(start = 8.dp))
+                }
+            }
+
+            // 3-step onboarding card for first-time users when server isn't paired yet
+            if (!serverReady) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 10.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Brush.linearGradient(listOf(GlowTeal.copy(alpha = 0.42f), GlassSheet)))
+                        .border(1.dp, StemMusic.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
+                        .clickable(onClick = onOpenSettings)
+                        .padding(14.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("اربط سيرفر Kaggle المجاني في 30 ثانية", style = MaterialTheme.typography.titleMedium, color = StemMusic)
+                        Text("1. افتح Kaggle واختر GPU T4 x2 + Internet ON  •  2. الصق kaggle_server.py وشغّله  •  3. اضغط هنا وامسح الـ QR", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+
+            // Multi-select batch action bar (Batch ZIP + Bulk Delete)
+            if (vm.selectedProjectIds.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(StemMusic.copy(alpha = 0.16f))
+                        .border(1.dp, StemMusic.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("${vm.selectedProjectIds.size} محدد", style = MaterialTheme.typography.labelMedium, color = InkPrimary, modifier = Modifier.weight(1f))
+                    TextButton(onClick = vm::exportSelectedAsZip) { Text("تصدير ZIP", color = StemVocals) }
+                    TextButton(onClick = vm::deleteSelectedProjects) { Text("حذف", color = GapCrimson) }
+                    TextButton(onClick = vm::clearProjectSelection) { Text("إلغاء", color = InkMuted) }
                 }
             }
 
@@ -522,6 +593,14 @@ private fun LibraryHomeScreen(
                                 }
                                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, containerColor = GlassSheet) {
                                     DropdownMenuItem(
+                                        text = { Text(if (proj.id in vm.selectedProjectIds) "إلغاء التحديد" else "تحديد للدفعة (ZIP)", color = StemMusic) },
+                                        onClick = { menuOpen = false; vm.toggleProjectSelection(proj.id) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("توفير المساحة", color = StemVocals) },
+                                        onClick = { menuOpen = false; vm.compactProjectStorage(proj) }
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("إعادة تسمية", color = InkPrimary) },
                                         onClick = { menuOpen = false; renamingProject = proj; renameText = proj.title }
                                     )
@@ -622,7 +701,22 @@ private fun SeparatingProgressScreen(
 ) {
     val inf = rememberInfiniteTransition(label = "orb")
     val angle by inf.animateFloat(0f, 360f, infiniteRepeatable(tween(4200, easing = LinearEasing)), label = "angle")
-    val pulse by inf.animateFloat(0.88f, 1.08f, infiniteRepeatable(tween(1800), RepeatMode.Reverse), label = "pulse")
+    val pulse by inf.animateFloat(0.90f, 1.07f, infiniteRepeatable(tween(1800), RepeatMode.Reverse), label = "pulse")
+    val smoothProgress by animateFloatAsState(
+        targetValue = state.progress.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 380),
+        label = "progressArc"
+    )
+    var nowMs by remember(state.startedAtMs) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(state.startedAtMs) {
+        while (true) {
+            kotlinx.coroutines.delay(1000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    val elapsedSec = if (state.startedAtMs > 0L) ((nowMs - state.startedAtMs) / 1000L).coerceAtLeast(0L) else 0L
+    val phases = listOf("رفع", "GPU", "تنزيل", "تجهيز")
+    val activePhaseLabel = phases.getOrElse(state.phaseIndex) { "GPU" }
 
     Box(
         modifier = Modifier
@@ -648,34 +742,108 @@ private fun SeparatingProgressScreen(
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("جاري المعالجة", style = MaterialTheme.typography.titleMedium)
-                Text("GPU", style = MonoReadoutBrightStyle.copy(color = StemMusic))
+                Text(activePhaseLabel, style = MonoReadoutBrightStyle.copy(color = StemMusic))
             }
 
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(modifier = Modifier.size(210.dp), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.size(220.dp), contentAlignment = Alignment.Center) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
-                        val stroke = 5.dp.toPx()
-                        val arcSize = Size(size.width - stroke * 2, size.height - stroke * 2)
-                        drawCircle(color = Color.White.copy(alpha = 0.08f), style = Stroke(width = stroke))
+                        val outerStroke = 2.5.dp.toPx()
+                        val mainStroke = 6.dp.toPx()
+                        val mainInset = 18.dp.toPx()
+                        val outerSize = Size(size.width - outerStroke * 2, size.height - outerStroke * 2)
+                        val mainSize = Size(size.width - mainInset * 2, size.height - mainInset * 2)
+
+                        // Subtle spinning outer halo
+                        drawCircle(color = Color.White.copy(alpha = 0.06f), style = Stroke(width = outerStroke))
                         rotate(angle) {
                             drawArc(
-                                brush = Brush.sweepGradient(listOf(StemVocals, StemMusic, Color.Transparent)),
+                                brush = Brush.sweepGradient(listOf(StemMusic.copy(alpha = 0.85f), Color.Transparent, Color.Transparent)),
                                 startAngle = 0f,
-                                sweepAngle = 210f,
+                                sweepAngle = 110f,
                                 useCenter = false,
-                                topLeft = Offset(stroke, stroke),
-                                size = arcSize,
-                                style = Stroke(width = stroke, cap = StrokeCap.Round)
+                                topLeft = Offset(outerStroke, outerStroke),
+                                size = outerSize,
+                                style = Stroke(width = outerStroke, cap = StrokeCap.Round)
+                            )
+                        }
+
+                        // Real determinate progress ring (0% -> 100%)
+                        drawArc(
+                            color = Color.White.copy(alpha = 0.09f),
+                            startAngle = -90f,
+                            sweepAngle = 360f,
+                            useCenter = false,
+                            topLeft = Offset(mainInset, mainInset),
+                            size = mainSize,
+                            style = Stroke(width = mainStroke, cap = StrokeCap.Round)
+                        )
+                        val sweep = (smoothProgress * 360f).coerceAtLeast(if (smoothProgress > 0f) 6f else 0f)
+                        if (sweep > 0f) {
+                            drawArc(
+                                brush = Brush.linearGradient(listOf(StemVocals, StemMusic)),
+                                startAngle = -90f,
+                                sweepAngle = sweep,
+                                useCenter = false,
+                                topLeft = Offset(mainInset, mainInset),
+                                size = mainSize,
+                                style = Stroke(width = mainStroke, cap = StrokeCap.Round)
                             )
                         }
                     }
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("${(state.progress.coerceIn(0f, 1f) * 100).toInt()}%", style = MonoReadoutBrightStyle.copy(fontSize = 34.sp, fontWeight = FontWeight.Bold))
+                        Text(
+                            "${(smoothProgress * 100f).toInt()}%",
+                            style = MonoReadoutBrightStyle.copy(fontSize = 36.sp, fontWeight = FontWeight.Bold)
+                        )
                         Spacer(Modifier.height(6.dp))
-                        PatchWaveformGlyph(modifier = Modifier.size(34.dp))
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            val elapsedText = formatMmSs(elapsedSec)
+                            val etaText = state.etaSeconds?.let { " / ~${formatMmSs(it.toLong())}" } ?: ""
+                            Text(
+                                "$elapsedText$etaText",
+                                style = MonoReadoutStyle.copy(fontSize = 12.sp, color = InkMuted)
+                            )
+                        }
                     }
                 }
-                Spacer(Modifier.height(24.dp))
+
+                Spacer(Modifier.height(20.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    phases.forEachIndexed { idx, label ->
+                        val active = idx == state.phaseIndex
+                        val done = idx < state.phaseIndex
+                        Surface(
+                            color = when {
+                                active -> StemMusic.copy(alpha = 0.18f)
+                                done -> StemVocals.copy(alpha = 0.14f)
+                                else -> GlassSoft
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                when {
+                                    active -> StemMusic.copy(alpha = 0.65f)
+                                    done -> StemVocals.copy(alpha = 0.45f)
+                                    else -> GlassStroke
+                                }
+                            )
+                        ) {
+                            Text(
+                                label,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = when {
+                                    active -> StemMusic
+                                    done -> StemVocals
+                                    else -> InkSubtle
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(18.dp))
                 Text(state.statusText.ifBlank { "جاري فصل المسارات…" }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
                 Spacer(Modifier.height(6.dp))
                 Text(title, style = MaterialTheme.typography.bodySmall, maxLines = 1)
@@ -698,6 +866,13 @@ private fun SeparatingProgressScreen(
             }
         }
     }
+}
+
+private fun formatMmSs(totalSec: Long): String {
+    val s = totalSec.coerceAtLeast(0L)
+    val m = s / 60L
+    val rem = s % 60L
+    return "%02d:%02d".format(m, rem)
 }
 
 @Composable
@@ -793,16 +968,29 @@ private fun ImportBottomSheet(
         }
 
         if (activePreset == CloudPreset.STANDARD) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                CloudConfig.supportedModels.forEach { m ->
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                items(CloudConfig.supportedModels) { m ->
                     val sel = cfg.selectedModelId == m.id
                     Surface(
                         onClick = { vm.updateCloudConfig(cfg.copy(selectedModelId = m.id)) },
-                        modifier = Modifier.weight(1f),
                         color = if (sel) InkPrimary else GlassSoft,
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(14.dp)
                     ) {
-                        Text(m.label, style = MaterialTheme.typography.labelMedium, color = if (sel) StageBlack else InkMuted, textAlign = TextAlign.Center, modifier = Modifier.padding(vertical = 8.dp), maxLines = 1)
+                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) {
+                            Text(
+                                m.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (sel) StageBlack else InkPrimary,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                            Text(
+                                m.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (sel) StageBlack.copy(alpha = 0.65f) else InkMuted,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }

@@ -10,6 +10,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -41,9 +42,11 @@ import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Undo
 import androidx.compose.material.icons.outlined.VideoFile
+import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -85,6 +88,9 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.naqistudio.app.core.audio.EqSettings
+import com.naqistudio.app.core.audio.ExportProfile
+import com.naqistudio.app.core.audio.MasterTarget
 import com.naqistudio.app.core.audio.MixerState
 import com.naqistudio.app.data.StudioProject
 import com.naqistudio.app.ml.vad.GapDetectionMode
@@ -119,6 +125,9 @@ fun StudioScreen(
     project: StudioProject?,
     vocalsPeaks: FloatArray,
     instrumentalPeaks: FloatArray,
+    extraStemPeaks: Map<String, FloatArray> = emptyMap(),
+    stemLevels: Map<String, Float> = emptyMap(),
+    sampleRateHz: Int = 44100,
     durationMs: Long,
     positionMs: Long,
     isPlaying: Boolean,
@@ -127,6 +136,12 @@ fun StudioScreen(
     segments: List<KeepSegment>,
     gapConfig: GapDetectorConfig,
     masteringEnabled: Boolean,
+    masterTarget: MasterTarget = MasterTarget.YOUTUBE,
+    eqSettings: EqSettings = EqSettings(),
+    autoDuckEnabled: Boolean = false,
+    isTranscribing: Boolean = false,
+    loopStartMs: Long? = null,
+    loopEndMs: Long? = null,
     canUndo: Boolean,
     canRedo: Boolean,
     exportMessage: String?,
@@ -140,6 +155,16 @@ fun StudioScreen(
     onMixerChange: (MixerState) -> Unit,
     onGapConfigChange: (GapDetectorConfig) -> Unit,
     onMasteringToggle: (Boolean) -> Unit,
+    onMasterTargetChange: (MasterTarget) -> Unit = {},
+    onEqChange: (EqSettings) -> Unit = {},
+    onAutoDuckToggle: (Boolean) -> Unit = {},
+    onResizeSegmentEdge: (index: Int, moveStart: Boolean, newMs: Long, recordUndo: Boolean) -> Unit = { _, _, _, _ -> },
+    onTranscribe: (String) -> Unit = {},
+    onExportSrt: () -> Unit = {},
+    onSetLoopA: () -> Unit = {},
+    onSetLoopB: () -> Unit = {},
+    onClearLoop: () -> Unit = {},
+    onApplyExportProfile: (ExportProfile) -> Unit = {},
     onAnalyzeGaps: () -> Unit,
     onTapSegmentIndex: (Int) -> Unit,
     onUndo: () -> Unit,
@@ -238,9 +263,17 @@ fun StudioScreen(
                 }
                 Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(project.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                    val srLabel = if (sampleRateHz % 1000 == 0) "${sampleRateHz / 1000} kHz" else "${"%.1f".format(sampleRateHz / 1000f)} kHz"
+                    val metaParts = buildList {
+                        add(if (project.isJumpcutOnly) "Auto-Jumpcut" else project.modelId.uppercase())
+                        project.bpm?.let { add("$it BPM") }
+                        project.musicalKey?.let { add(it) }
+                        add(srLabel)
+                    }
                     Text(
-                        if (project.isJumpcutOnly) "Auto-Jumpcut" else "${project.modelId.uppercase()} • 44.1 kHz",
-                        style = MonoReadoutStyle
+                        metaParts.joinToString(" • "),
+                        style = MonoReadoutStyle,
+                        maxLines = 1
                     )
                 }
                 Box(
@@ -264,6 +297,8 @@ fun StudioScreen(
                         durationMs = durationMs,
                         positionMs = positionMs,
                         segments = segments,
+                        loopStartMs = loopStartMs,
+                        loopEndMs = loopEndMs,
                         onSeekMs = onSeekMs,
                         onLongPressSegment = { idx ->
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -318,8 +353,8 @@ fun StudioScreen(
                 }
             }
 
-            // 3. HERO PER-STEM WAVEFORM DRAGGABLE MIXER LANES
-            val laneHeight = if (project.extraStems.isEmpty() && !project.isJumpcutOnly) 114.dp else 82.dp
+            // 3. HERO PER-STEM WAVEFORM DRAGGABLE MIXER LANES (2, 4, or 6 live stems!)
+            val laneHeight = if (project.extraStems.isEmpty() && !project.isJumpcutOnly) 114.dp else 78.dp
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -337,6 +372,7 @@ fun StudioScreen(
                     muted = mixerState.vocalsMuted,
                     solo = mixerState.vocalsSolo,
                     isPlaying = isPlaying,
+                    level = stemLevels["vocals"] ?: 0f,
                     heightDp = laneHeight.value,
                     onGainChange = { onMixerChange(mixerState.copy(vocalsGain = it)) },
                     onToggleMute = {
@@ -349,7 +385,7 @@ fun StudioScreen(
                     }
                 )
 
-                if (!project.isJumpcutOnly) {
+                if (!project.isJumpcutOnly && project.extraStems.isEmpty()) {
                     StemWaveformLane(
                         title = "الموسيقى",
                         icon = Icons.Outlined.MusicNote,
@@ -360,6 +396,7 @@ fun StudioScreen(
                         muted = mixerState.instrumentalMuted,
                         solo = mixerState.instrumentalSolo,
                         isPlaying = isPlaying,
+                        level = stemLevels["instrumental"] ?: 0f,
                         heightDp = laneHeight.value,
                         onGainChange = { onMixerChange(mixerState.copy(instrumentalGain = it)) },
                         onToggleMute = {
@@ -373,28 +410,54 @@ fun StudioScreen(
                     )
                 }
 
-                // Multi-stem export tiles when 4/6 stems exist
+                // Live mixable 4/6-stem lanes with real waveforms, VU meters, and per-stem export
                 if (project.extraStems.isNotEmpty()) {
-                    Text("المسارات المنفصلة (اضغط للتصدير)", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
                     project.extraStems.keys.forEach { key ->
                         val color = stemColor(key)
-                        val rawExt = project.extraStemsMp3[key]?.let { File(it).extension.uppercase() }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(color.copy(alpha = 0.09f))
-                                .border(1.dp, color.copy(alpha = 0.25f), RoundedCornerShape(18.dp))
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(color))
-                            Text(stemArabicLabel(key), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                            SmallPillButton("WAV", color = InkPrimary, enabled = !isBusy) { onExportExtraStem(key, false) }
-                            if (rawExt != null) {
-                                SmallPillButton(rawExt, color = color, enabled = !isBusy) { onExportExtraStem(key, true) }
+                        val g = mixerState.stemGains[key] ?: 1.0f
+                        val isMuted = key in mixerState.stemMuted
+                        val isSolo = key in mixerState.stemSolo
+                        StemWaveformLane(
+                            title = stemArabicLabel(key),
+                            icon = Icons.Outlined.Equalizer,
+                            color = color,
+                            peaks = extraStemPeaks[key] ?: FloatArray(0),
+                            progressFrac = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f,
+                            gain = g,
+                            muted = isMuted,
+                            solo = isSolo,
+                            isPlaying = isPlaying,
+                            level = stemLevels[key] ?: 0f,
+                            heightDp = laneHeight.value,
+                            onGainChange = { newG ->
+                                onMixerChange(mixerState.copy(stemGains = mixerState.stemGains + (key to newG)))
+                            },
+                            onToggleMute = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                val next = if (isMuted) mixerState.stemMuted - key else mixerState.stemMuted + key
+                                onMixerChange(mixerState.copy(stemMuted = next))
+                            },
+                            onToggleSolo = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                val next = if (isSolo) mixerState.stemSolo - key else mixerState.stemSolo + key
+                                onMixerChange(mixerState.copy(stemSolo = next))
                             }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        project.extraStems.keys.forEach { key ->
+                            val rawExt = project.extraStemsMp3[key]?.let { File(it).extension.uppercase() }
+                            SmallPillButton(
+                                label = "${stemArabicLabel(key)} ${rawExt ?: "WAV"}",
+                                color = stemColor(key),
+                                enabled = !isBusy
+                            ) { onExportExtraStem(key, rawExt != null) }
                         }
                     }
                 }
@@ -485,16 +548,14 @@ fun StudioScreen(
                         .padding(vertical = 8.dp, horizontal = 6.dp)
                 ) {
                     DockToolItem(Modifier.weight(1f), Icons.Outlined.ContentCut, "الفراغات", GapCrimson) { openSheet = "gaps" }
-                    DockToolItem(Modifier.weight(1f), Icons.Outlined.Speed, "السرعة", StemDrums) { openSheet = "speed" }
+                    DockToolItem(Modifier.weight(1f), Icons.Outlined.ZoomIn, "زوم", StemVocals) { openSheet = "zoom" }
                     DockToolItem(
                         Modifier.weight(1f),
                         Icons.Outlined.Equalizer,
-                        if (masteringEnabled) "ماستر ✓" else "ماستر",
-                        if (masteringEnabled) StemVocals else InkMuted
-                    ) {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onMasteringToggle(!masteringEnabled)
-                    }
+                        if (masteringEnabled || !eqSettings.isFlat || autoDuckEnabled) "ماستر ✓" else "ماستر",
+                        if (masteringEnabled || !eqSettings.isFlat || autoDuckEnabled) StemVocals else InkMuted
+                    ) { openSheet = "master" }
+                    DockToolItem(Modifier.weight(1f), Icons.Outlined.Speed, "السرعة", StemDrums) { openSheet = "speed" }
                     DockToolItem(Modifier.weight(1f), Icons.Outlined.Download, "تصدير", StemMusic) { openSheet = "export" }
                 }
             }
@@ -521,9 +582,55 @@ fun StudioScreen(
                 onAnalyze = onAnalyzeGaps
             )
         }
+    } else if (openSheet == "zoom") {
+        ModalBottomSheet(onDismissRequest = { openSheet = null }, sheetState = sheetState, containerColor = GlassSheet) {
+            DualWaveformZoomSheet(
+                vocalsPeaks = vocalsPeaks,
+                instrumentalPeaks = instrumentalPeaks,
+                durationMs = durationMs,
+                positionMs = positionMs,
+                segments = segments,
+                canUndo = canUndo,
+                canRedo = canRedo,
+                onSeekMs = onSeekMs,
+                onToggleSegment = onTapSegmentIndex,
+                onResizeEdge = onResizeSegmentEdge,
+                onUndo = onUndo,
+                onRedo = onRedo,
+                onDone = { openSheet = null }
+            )
+        }
+    } else if (openSheet == "master") {
+        ModalBottomSheet(onDismissRequest = { openSheet = null }, sheetState = sheetState, containerColor = GlassSheet) {
+            MasterEqSheet(
+                project = project,
+                masteringEnabled = masteringEnabled,
+                masterTarget = masterTarget,
+                eqSettings = eqSettings,
+                autoDuckEnabled = autoDuckEnabled,
+                isTranscribing = isTranscribing,
+                isBusy = isBusy,
+                onMasteringToggle = onMasteringToggle,
+                onTargetChange = onMasterTargetChange,
+                onEqChange = onEqChange,
+                onAutoDuckToggle = onAutoDuckToggle,
+                onTranscribe = onTranscribe,
+                onExportSrt = onExportSrt,
+                onDone = { openSheet = null }
+            )
+        }
     } else if (openSheet == "speed") {
         ModalBottomSheet(onDismissRequest = { openSheet = null }, sheetState = sheetState, containerColor = GlassSheet) {
-            SpeedPitchSheet(mixerState = mixerState, onChange = onMixerChange, onDone = { openSheet = null })
+            SpeedPitchSheet(
+                mixerState = mixerState,
+                loopStartMs = loopStartMs,
+                loopEndMs = loopEndMs,
+                onChange = onMixerChange,
+                onSetLoopA = onSetLoopA,
+                onSetLoopB = onSetLoopB,
+                onClearLoop = onClearLoop,
+                onDone = { openSheet = null }
+            )
         }
     } else if (openSheet == "export") {
         ModalBottomSheet(onDismissRequest = { openSheet = null }, sheetState = sheetState, containerColor = GlassSheet) {
@@ -535,9 +642,11 @@ fun StudioScreen(
                 canShare = canShareLastExport,
                 isBusy = isBusy,
                 onMasteringToggle = onMasteringToggle,
+                onApplyProfile = onApplyExportProfile,
                 onExportAudio = { fmt -> onExportAudio(fmt) },
                 onExportVocalsRaw = onExportVocalsRaw,
                 onExportInstRaw = onExportInstrumentalRaw,
+                onExportSrt = onExportSrt,
                 onExportVideo = onExportVideo,
                 onShare = onShareLastExport
             )
@@ -551,6 +660,8 @@ private fun OverviewTimelineBar(
     durationMs: Long,
     positionMs: Long,
     segments: List<KeepSegment>,
+    loopStartMs: Long? = null,
+    loopEndMs: Long? = null,
     onSeekMs: (Long) -> Unit,
     onLongPressSegment: (Int) -> Unit
 ) {
@@ -591,6 +702,16 @@ private fun OverviewTimelineBar(
             val stride = if (peaks.isNotEmpty()) peaks.size.toFloat() / bars else 1f
             val step = w / bars
 
+            if (loopStartMs != null && durationMs > 0L) {
+                val xA = (loopStartMs.toFloat() / durationMs).coerceIn(0f, 1f) * w
+                val xB = ((loopEndMs ?: durationMs).toFloat() / durationMs).coerceIn(0f, 1f) * w
+                if (loopEndMs != null && xB > xA) {
+                    drawRect(StemDrums.copy(alpha = 0.16f), Offset(xA, 0f), Size(xB - xA, h))
+                    drawLine(StemDrums, Offset(xB, 0f), Offset(xB, h), strokeWidth = 3f)
+                }
+                drawLine(StemDrums, Offset(xA, 0f), Offset(xA, h), strokeWidth = 3f)
+            }
+
             for (i in 0 until bars) {
                 val frac = i.toFloat() / bars
                 val msAtBar = (frac * durationMs).toLong()
@@ -622,6 +743,7 @@ private fun StemWaveformLane(
     muted: Boolean,
     solo: Boolean,
     isPlaying: Boolean,
+    level: Float = 0f,
     heightDp: Float,
     onGainChange: (Float) -> Unit,
     onToggleMute: () -> Unit,
@@ -708,7 +830,7 @@ private fun StemWaveformLane(
                 Spacer(Modifier.weight(1f))
                 Column(horizontalAlignment = Alignment.End) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        StemVuMeter(isPlaying = isPlaying, muted = muted, color = color)
+                        StemVuMeter(isPlaying = isPlaying, muted = muted, color = color, level = level)
                         Text(title, style = MaterialTheme.typography.titleMedium)
                     }
                     Text("${(gain * 100).toInt()}%", style = MonoReadoutBrightStyle.copy(color = InkPrimary.copy(alpha = 0.8f)))
@@ -905,22 +1027,60 @@ private fun GapsBottomSheet(
 }
 
 @Composable
-private fun SpeedPitchSheet(mixerState: MixerState, onChange: (MixerState) -> Unit, onDone: () -> Unit) {
+private fun SpeedPitchSheet(
+    mixerState: MixerState,
+    loopStartMs: Long?,
+    loopEndMs: Long?,
+    onChange: (MixerState) -> Unit,
+    onSetLoopA: () -> Unit,
+    onSetLoopB: () -> Unit,
+    onClearLoop: () -> Unit,
+    onDone: () -> Unit
+) {
+    val currentSemis = ExportProfile.pitchRatioToSemitones(mixerState.pitch)
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("السرعة والنغمة", style = MaterialTheme.typography.headlineSmall)
+        Text("السرعة والمقام والتكرار", style = MaterialTheme.typography.headlineSmall)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("السرعة (Tempo)", style = MaterialTheme.typography.bodyMedium)
             Text("${"%.2f".format(mixerState.tempo)}x", style = MonoReadoutBrightStyle.copy(color = StemMusic))
         }
         Slider(value = mixerState.tempo, onValueChange = { onChange(mixerState.copy(tempo = it)) }, valueRange = 0.5f..2.0f, colors = SliderDefaults.colors(thumbColor = InkPrimary, activeTrackColor = StemMusic))
+
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("النغمة (Pitch)", style = MaterialTheme.typography.bodyMedium)
-            Text("${"%.2f".format(mixerState.pitch)}x", style = MonoReadoutBrightStyle.copy(color = StemDrums))
+            Text("تغيير المقام (Semitones)", style = MaterialTheme.typography.bodyMedium)
+            Text("${if (currentSemis > 0) "+" else ""}$currentSemis st", style = MonoReadoutBrightStyle.copy(color = StemDrums))
         }
-        Slider(value = mixerState.pitch, onValueChange = { onChange(mixerState.copy(pitch = it)) }, valueRange = 0.5f..2.0f, colors = SliderDefaults.colors(thumbColor = InkPrimary, activeTrackColor = StemDrums))
+        Slider(
+            value = currentSemis.toFloat(),
+            onValueChange = { st -> onChange(mixerState.copy(pitch = ExportProfile.semitonesToPitchRatio(st.toInt()))) },
+            valueRange = -6f..6f,
+            steps = 11,
+            colors = SliderDefaults.colors(thumbColor = InkPrimary, activeTrackColor = StemDrums)
+        )
+
+        Column(
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(GlassSoft).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("تكرار جزء للتدريب (A–B Loop)", style = MaterialTheme.typography.bodySmall)
+                if (loopStartMs != null) {
+                    Text(
+                        "${formatShortMs(loopStartMs)} → ${loopEndMs?.let(::formatShortMs) ?: "…"}",
+                        style = MonoReadoutStyle.copy(color = StemDrums)
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                SmallPillButton("بداية A", Modifier.weight(1f), StemDrums, true, onSetLoopA)
+                SmallPillButton("نهاية B", Modifier.weight(1f), StemDrums, loopStartMs != null, onSetLoopB)
+                SmallPillButton("مسح", Modifier.weight(1f), InkMuted, loopStartMs != null, onClearLoop)
+            }
+        }
+
         Spacer(Modifier.height(4.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(onClick = { onChange(mixerState.copy(tempo = 1f, pitch = 1f)) }, modifier = Modifier.weight(1f).height(46.dp), shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, GlassStroke)) {
+            OutlinedButton(onClick = { onChange(mixerState.copy(tempo = 1f, pitch = 1f)); onClearLoop() }, modifier = Modifier.weight(1f).height(46.dp), shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, GlassStroke)) {
                 Text("إعادة للطبيعي", color = InkPrimary)
             }
             Button(onClick = onDone, modifier = Modifier.weight(1f).height(46.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = StageBlack)) {
@@ -939,9 +1099,11 @@ private fun ExportBottomSheet(
     canShare: Boolean,
     isBusy: Boolean,
     onMasteringToggle: (Boolean) -> Unit,
+    onApplyProfile: (ExportProfile) -> Unit,
     onExportAudio: (String) -> Unit,
     onExportVocalsRaw: () -> Unit,
     onExportInstRaw: () -> Unit,
+    onExportSrt: () -> Unit,
     onExportVideo: () -> Unit,
     onShare: () -> Unit
 ) {
@@ -958,6 +1120,23 @@ private fun ExportBottomSheet(
     ) {
         Text("تصدير الملف", style = MaterialTheme.typography.headlineSmall)
 
+        Text("بروفايلات جاهزة بضغطة واحدة", style = MaterialTheme.typography.bodySmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+            ExportProfile.entries.forEach { prof ->
+                Surface(
+                    onClick = { if (!isBusy) onApplyProfile(prof) },
+                    color = StemMusic.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, StemMusic.copy(alpha = 0.35f))
+                ) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                        Text(prof.label, style = MaterialTheme.typography.labelMedium, color = InkPrimary, fontWeight = FontWeight.Bold)
+                        Text(prof.hint, style = MonoReadoutStyle.copy(color = StemMusic))
+                    }
+                }
+            }
+        }
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -968,8 +1147,8 @@ private fun ExportBottomSheet(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column(Modifier.weight(1f)) {
-                Text("ماستر تلقائي (-14 dB)", style = MaterialTheme.typography.titleMedium)
-                Text("توازن مستوى الصوت + Fade In/Out", style = MaterialTheme.typography.bodySmall)
+                Text("ماستر حقيقي (ITU-R LUFS)", style = MaterialTheme.typography.titleMedium)
+                Text("توازن مستوى الصوت + Limiter + Fade In/Out", style = MaterialTheme.typography.bodySmall)
             }
             Switch(
                 checked = masteringEnabled,
@@ -979,19 +1158,25 @@ private fun ExportBottomSheet(
         }
 
         Text("المكس الكامل — اختر الجودة", style = MaterialTheme.typography.bodySmall)
-        // Row 1: Lossless WAVs
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             ExportFormatTile(Modifier.weight(1f), "WAV 16", "قياسي", !isBusy, primary = false) { onExportAudio("mix_wav_16") }
             ExportFormatTile(Modifier.weight(1f), "WAV 24", "استوديو", !isBusy, primary = true) { onExportAudio("mix_wav_24") }
             ExportFormatTile(Modifier.weight(1f), "WAV 32f", "ماسترينج", !isBusy, primary = false) { onExportAudio("mix_wav_32f") }
         }
-        // Row 2: AAC M4A bitrates + Opus
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             ExportFormatTile(Modifier.weight(1f), "M4A 320", "AAC نقي", !isBusy, primary = false) { onExportAudio("mix_m4a_320") }
             ExportFormatTile(Modifier.weight(1f), "M4A 192", "متوازن", !isBusy, primary = false) { onExportAudio("mix_m4a_192") }
-            ExportFormatTile(Modifier.weight(1f), "OPUS", "أصغر حجم", !isBusy, primary = false) { onExportAudio("mix_ogg") }
+            ExportFormatTile(Modifier.weight(1f), "M4A 128", "خفيف", !isBusy, primary = false) { onExportAudio("mix_m4a_128") }
         }
-        ExportFormatTile(Modifier.fillMaxWidth(), "M4A 128k", "حجم خفيف للمشاركة السريعة", !isBusy, primary = false) { onExportAudio("mix_m4a_128") }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            ExportFormatTile(Modifier.weight(1f), "OPUS 192", "عالي", !isBusy, primary = false) { onExportAudio("mix_ogg_192") }
+            ExportFormatTile(Modifier.weight(1f), "OPUS 128", "متوازن", !isBusy, primary = false) { onExportAudio("mix_ogg_128") }
+            ExportFormatTile(Modifier.weight(1f), "OPUS 96", "واتساب", !isBusy, primary = false) { onExportAudio("mix_ogg_96") }
+        }
+
+        if (!project.transcriptSrt.isNullOrBlank()) {
+            SmallPillButton("حفظ ملف الكلمات SRT", Modifier.fillMaxWidth(), StemVocals, !isBusy, onExportSrt)
+        }
 
         if (!project.isJumpcutOnly) {
             Text("المسارات المنفصلة (فوري + WAV)", style = MaterialTheme.typography.bodySmall)
@@ -1123,6 +1308,313 @@ private fun SheetSwitchRow(label: String, checked: Boolean, onChange: (Boolean) 
             onCheckedChange = onChange,
             colors = SwitchDefaults.colors(checkedThumbColor = InkPrimary, checkedTrackColor = StemVocals)
         )
+    }
+}
+
+@Composable
+private fun DualWaveformZoomSheet(
+    vocalsPeaks: FloatArray,
+    instrumentalPeaks: FloatArray,
+    durationMs: Long,
+    positionMs: Long,
+    segments: List<KeepSegment>,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    onSeekMs: (Long) -> Unit,
+    onToggleSegment: (Int) -> Unit,
+    onResizeEdge: (index: Int, moveStart: Boolean, newMs: Long, recordUndo: Boolean) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onDone: () -> Unit
+) {
+    var zoom by rememberSaveable { mutableStateOf(2f) }
+    val zoomLevels = listOf(1f, 2f, 4f, 8f)
+    val latestOnResize by rememberUpdatedState(onResizeEdge)
+    val safeDur = durationMs.coerceAtLeast(1L)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("محرر الموجة المزدوجة", style = MaterialTheme.typography.headlineSmall)
+            Text("${zoom.toInt()}x", style = MonoReadoutBrightStyle.copy(color = StemVocals))
+        }
+
+        MoisesPillSelector(
+            items = zoomLevels.map { "${it.toInt()}x" },
+            selectedIndex = zoomLevels.indexOfFirst { abs(it - zoom) < 0.1f }.coerceAtLeast(1),
+            onSelect = { zoom = zoomLevels[it] }
+        )
+
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(176.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color.White.copy(alpha = 0.04f))
+                    .border(1.dp, GlassStroke, RoundedCornerShape(20.dp))
+            ) {
+                val baseW = maxWidth
+                val canvasW = baseW * zoom
+                val scrollState = rememberScrollState()
+                Box(
+                    modifier = Modifier
+                        .horizontalScroll(scrollState)
+                        .width(canvasW)
+                        .fillMaxHeight()
+                ) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(safeDur) {
+                                detectTapGestures { offset ->
+                                    val frac = (offset.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                    onSeekMs((frac * safeDur).toLong())
+                                }
+                            }
+                    ) {
+                        val w = size.width
+                        val h = size.height
+                        val topMid = h * 0.28f
+                        val botMid = h * 0.72f
+
+                        // Gap regions
+                        segments.forEach { seg ->
+                            if (seg.action != SegmentAction.KEEP) {
+                                val x0 = (seg.startMs.toFloat() / safeDur) * w
+                                val x1 = (seg.endMs.toFloat() / safeDur) * w
+                                drawRect(
+                                    color = GapCrimson.copy(alpha = 0.20f),
+                                    topLeft = Offset(x0, 0f),
+                                    size = Size((x1 - x0).coerceAtLeast(2f), h)
+                                )
+                            }
+                        }
+
+                        // Vocals waveform (top)
+                        if (vocalsPeaks.isNotEmpty()) {
+                            val bars = minOf(180, vocalsPeaks.size * maxOf(1, zoom.toInt() / 2))
+                            val step = w / bars
+                            for (i in 0 until bars) {
+                                val idx = ((i.toFloat() / bars) * vocalsPeaks.size).toInt().coerceIn(0, vocalsPeaks.lastIndex)
+                                val amp = (vocalsPeaks[idx] * h * 0.20f).coerceAtLeast(2f)
+                                val x = i * step + step / 2f
+                                drawLine(StemVocals.copy(alpha = 0.85f), Offset(x, topMid - amp), Offset(x, topMid + amp), strokeWidth = maxOf(1.5f, step * 0.52f), cap = StrokeCap.Round)
+                            }
+                        }
+
+                        // Instrumental waveform (bottom)
+                        if (instrumentalPeaks.isNotEmpty()) {
+                            val bars = minOf(180, instrumentalPeaks.size * maxOf(1, zoom.toInt() / 2))
+                            val step = w / bars
+                            for (i in 0 until bars) {
+                                val idx = ((i.toFloat() / bars) * instrumentalPeaks.size).toInt().coerceIn(0, instrumentalPeaks.lastIndex)
+                                val amp = (instrumentalPeaks[idx] * h * 0.20f).coerceAtLeast(2f)
+                                val x = i * step + step / 2f
+                                drawLine(StemMusic.copy(alpha = 0.78f), Offset(x, botMid - amp), Offset(x, botMid + amp), strokeWidth = maxOf(1.5f, step * 0.52f), cap = StrokeCap.Round)
+                            }
+                        }
+
+                        // Center divider + playhead
+                        drawLine(GlassStroke, Offset(0f, h / 2f), Offset(w, h / 2f), strokeWidth = 1f)
+                        val px = (positionMs.toFloat() / safeDur).coerceIn(0f, 1f) * w
+                        drawLine(InkPrimary, Offset(px, 0f), Offset(px, h), strokeWidth = 3f)
+                    }
+
+                    // Draggable start / end handles for every non-KEEP cut segment!
+                    val density = androidx.compose.ui.platform.LocalDensity.current
+                    val canvasWidthPx = with(density) { canvasW.toPx() }.coerceAtLeast(1f)
+                    segments.forEachIndexed { idx, seg ->
+                        if (seg.action == SegmentAction.KEEP) return@forEachIndexed
+                        val xStartDp = canvasW * (seg.startMs.toFloat() / safeDur)
+                        val xEndDp = canvasW * (seg.endMs.toFloat() / safeDur)
+
+                        Box(
+                            modifier = Modifier
+                                .offset(x = xStartDp - 10.dp)
+                                .width(20.dp)
+                                .fillMaxHeight()
+                                .pointerInput(idx, safeDur, canvasWidthPx, seg.startMs) {
+                                    var dragMs = seg.startMs.toFloat()
+                                    detectHorizontalDragGestures(
+                                        onDragStart = { dragMs = seg.startMs.toFloat() },
+                                        onHorizontalDrag = { change, dragAmount ->
+                                            change.consume()
+                                            dragMs = (dragMs + (dragAmount / canvasWidthPx) * safeDur).coerceIn(0f, safeDur.toFloat())
+                                            latestOnResize(idx, true, dragMs.toLong(), false)
+                                        },
+                                        onDragEnd = { latestOnResize(idx, true, dragMs.toLong(), true) }
+                                    )
+                                }
+                                .clickable { onToggleSegment(idx) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(Modifier.width(3.dp).fillMaxHeight(0.88f).clip(RoundedCornerShape(4.dp)).background(GapCrimson))
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .offset(x = xEndDp - 10.dp)
+                                .width(20.dp)
+                                .fillMaxHeight()
+                                .pointerInput(idx, safeDur, canvasWidthPx, seg.endMs) {
+                                    var dragMs = seg.endMs.toFloat()
+                                    detectHorizontalDragGestures(
+                                        onDragStart = { dragMs = seg.endMs.toFloat() },
+                                        onHorizontalDrag = { change, dragAmount ->
+                                            change.consume()
+                                            dragMs = (dragMs + (dragAmount / canvasWidthPx) * safeDur).coerceIn(0f, safeDur.toFloat())
+                                            latestOnResize(idx, false, dragMs.toLong(), false)
+                                        },
+                                        onDragEnd = { latestOnResize(idx, false, dragMs.toLong(), true) }
+                                    )
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(Modifier.width(3.dp).fillMaxHeight(0.88f).clip(RoundedCornerShape(4.dp)).background(GapCrimson))
+                        }
+                    }
+                }
+            }
+        }
+
+        Text("اسحب الحواف الحمراء لتعديل حدود الفراغ بدقة • اضغط للقفز", style = MaterialTheme.typography.bodySmall, color = InkSubtle)
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            TextButton(onClick = onUndo, enabled = canUndo) { Text("تراجع", color = if (canUndo) InkPrimary else InkSubtle) }
+            TextButton(onClick = onRedo, enabled = canRedo) { Text("إعادة", color = if (canRedo) InkPrimary else InkSubtle) }
+            Spacer(Modifier.weight(1f))
+            Button(onClick = onDone, shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = StageBlack)) {
+                Text("تم", fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MasterEqSheet(
+    project: StudioProject,
+    masteringEnabled: Boolean,
+    masterTarget: MasterTarget,
+    eqSettings: EqSettings,
+    autoDuckEnabled: Boolean,
+    isTranscribing: Boolean,
+    isBusy: Boolean,
+    onMasteringToggle: (Boolean) -> Unit,
+    onTargetChange: (MasterTarget) -> Unit,
+    onEqChange: (EqSettings) -> Unit,
+    onAutoDuckToggle: (Boolean) -> Unit,
+    onTranscribe: (String) -> Unit,
+    onExportSrt: () -> Unit,
+    onDone: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("الماستر والـ EQ والكلمات", style = MaterialTheme.typography.headlineSmall)
+
+        SheetSwitchRow("ماستر حقيقي (ITU-R LUFS)", masteringEnabled, onMasteringToggle)
+        if (masteringEnabled) {
+            MoisesPillSelector(
+                items = MasterTarget.entries.map { it.label },
+                selectedIndex = MasterTarget.entries.indexOf(masterTarget).coerceAtLeast(0),
+                onSelect = { onTargetChange(MasterTarget.entries[it]) }
+            )
+        }
+
+        if (!project.isJumpcutOnly) {
+            SheetSwitchRow("خفض الموسيقى تلقائياً عند الكلام (Auto-Duck)", autoDuckEnabled, onAutoDuckToggle)
+        }
+
+        Column(
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(GlassSoft).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Bass (120 Hz)", style = MaterialTheme.typography.bodySmall)
+                Text("${"%+.1f".format(eqSettings.bassDb)} dB", style = MonoReadoutStyle)
+            }
+            Slider(value = eqSettings.bassDb, onValueChange = { onEqChange(eqSettings.copy(bassDb = it)) }, valueRange = -8f..8f, colors = SliderDefaults.colors(thumbColor = InkPrimary, activeTrackColor = StemBass))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Mid (1 kHz)", style = MaterialTheme.typography.bodySmall)
+                Text("${"%+.1f".format(eqSettings.midDb)} dB", style = MonoReadoutStyle)
+            }
+            Slider(value = eqSettings.midDb, onValueChange = { onEqChange(eqSettings.copy(midDb = it)) }, valueRange = -8f..8f, colors = SliderDefaults.colors(thumbColor = InkPrimary, activeTrackColor = StemDrums))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Air (8 kHz)", style = MaterialTheme.typography.bodySmall)
+                Text("${"%+.1f".format(eqSettings.airDb)} dB", style = MonoReadoutStyle)
+            }
+            Slider(value = eqSettings.airDb, onValueChange = { onEqChange(eqSettings.copy(airDb = it)) }, valueRange = -8f..8f, colors = SliderDefaults.colors(thumbColor = InkPrimary, activeTrackColor = StemVocals))
+            if (!eqSettings.isFlat) {
+                TextButton(onClick = { onEqChange(EqSettings()) }, modifier = Modifier.align(Alignment.End)) {
+                    Text("تصفير الـ EQ", color = InkMuted)
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(GlassSoft).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Outlined.Subtitles, null, tint = StemMusic, modifier = Modifier.size(18.dp))
+                Text("تفريغ الكلمات والترجمة (Whisper SRT)", style = MaterialTheme.typography.titleMedium)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { onTranscribe("ar") },
+                    enabled = !isTranscribing && !isBusy,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, StemMusic.copy(alpha = 0.55f))
+                ) {
+                    Text(if (isTranscribing) "جاري…" else "عربي SRT", color = StemMusic, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { onTranscribe("auto") },
+                    enabled = !isTranscribing && !isBusy,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, GlassStroke)
+                ) {
+                    Text("تلقائي", color = InkPrimary, maxLines = 1)
+                }
+            }
+            if (!project.transcriptSrt.isNullOrBlank()) {
+                Text(
+                    project.transcriptSrt.lines().filter { it.isNotBlank() && !it.contains("-->") && it.toIntOrNull() == null }.take(4).joinToString(" • "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = InkMuted,
+                    maxLines = 3
+                )
+                Button(
+                    onClick = onExportSrt,
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = StemVocals, contentColor = StageBlack)
+                ) {
+                    Text("حفظ ملف SRT في Downloads", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        Button(
+            onClick = onDone,
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = InkPrimary, contentColor = StageBlack)
+        ) { Text("تم", fontWeight = FontWeight.Bold) }
     }
 }
 

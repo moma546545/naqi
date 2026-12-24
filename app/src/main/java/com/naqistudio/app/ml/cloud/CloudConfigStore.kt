@@ -1,8 +1,16 @@
 package com.naqistudio.app.ml.cloud
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 data class CloudModelOption(
     val id: String,
@@ -12,8 +20,9 @@ data class CloudModelOption(
 
 enum class CloudPreset(val id: String, val label: String, val hint: String) {
     STANDARD("standard", "عادي", "اختيار الموديل يدوياً"),
-    ACAPELLA("acapella", "أكابيلا", "BS-RoFormer + إزالة الصدى"),
-    KARAOKE("karaoke", "كاريوكي", "موسيقى صافية بأقل صوت بشري"),
+    ACAPELLA("acapella", "أكابيلا", "Mel-RoFormer + إزالة الصدى"),
+    KARAOKE("karaoke", "كاريوكي برو", "عزل المطرب وحفظ الكورال الخلفي"),
+    ENSEMBLE("ensemble", "أعلى جودة عالمياً", "BS+Mel بالتوازي على T4×2"),
     PODCAST("podcast", "بودكاست", "عزل + إزالة صدى + كشف سكاتات"),
     STEMS4("stems4", "4 مسارات", "صوت • طبول • باص • أخرى"),
     STEMS6("stems6", "6 مسارات", "صوت • طبول • باص • جيتار • بيانو • أخرى");
@@ -73,9 +82,11 @@ data class CloudConfig(
         private val qrJson = Json { ignoreUnknownKeys = true }
 
         val supportedModels: List<CloudModelOption> = listOf(
-            CloudModelOption("mdx23c_instvoc_hq", "MDX23C HQ", "الأفضل يومياً"),
-            CloudModelOption("bs_roformer_317", "BS-RoFormer", "أعلى نقاء"),
-            CloudModelOption("inst_hq_5", "Inst_HQ_5", "الأسرع")
+            CloudModelOption("mdx23c_instvoc_hq", "MDX23C HQ", "الأسرع بجودة ممتازة"),
+            CloudModelOption("mel_band_roformer", "Mel-RoFormer", "أنقى صوت وتفاصيل"),
+            CloudModelOption("bs_roformer_317", "BS-RoFormer", "أعلى SDR للميكسات"),
+            CloudModelOption("karaoke_becruily", "Karaoke Pro", "عزل المطرب عن الكورال"),
+            CloudModelOption("inst_hq_5", "Inst_HQ_5", "سريع للكاريوكي")
         )
 
         fun normalizeServerUrl(raw: String): String = raw.trim().trimEnd('/')
@@ -101,32 +112,104 @@ data class CloudConfig(
 class CloudConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences("naqi_cloud_prefs", Context.MODE_PRIVATE)
 
-    fun load(): CloudConfig = CloudConfig(
-        serverUrl = prefs.getString(KEY_URL, "").orEmpty(),
-        apiToken = prefs.getString(KEY_TOKEN, "").orEmpty(),
-        selectedModelId = prefs.getString(KEY_MODEL, CloudConfig.DEFAULT_CLOUD_MODEL)
-            ?: CloudConfig.DEFAULT_CLOUD_MODEL,
-        applyDereverb = prefs.getBoolean(KEY_DEREVERB, false),
-        selectedPresetId = prefs.getString(KEY_PRESET, CloudPreset.STANDARD.id) ?: CloudPreset.STANDARD.id,
-        selectedQualityId = prefs.getString(KEY_QUALITY, CloudQuality.BALANCED.id) ?: CloudQuality.BALANCED.id,
-        selectedOutputFormatId = prefs.getString(KEY_OUTPUT_FMT, CloudOutputFormat.MP3.id) ?: CloudOutputFormat.MP3.id
-    )
+    fun load(): CloudConfig {
+        val rawEnc = prefs.getString(KEY_TOKEN_ENC, null)
+        val token = if (!rawEnc.isNullOrBlank()) {
+            decryptToken(rawEnc).orEmpty()
+        } else {
+            // Migrate legacy plaintext token once into Keystore-encrypted storage.
+            val legacy = prefs.getString(KEY_TOKEN, "").orEmpty()
+            if (legacy.isNotBlank()) {
+                val enc = encryptToken(legacy)
+                if (enc != null) {
+                    prefs.edit().putString(KEY_TOKEN_ENC, enc).remove(KEY_TOKEN).apply()
+                }
+            }
+            legacy
+        }
+
+        return CloudConfig(
+            serverUrl = prefs.getString(KEY_URL, "").orEmpty(),
+            apiToken = token,
+            selectedModelId = prefs.getString(KEY_MODEL, CloudConfig.DEFAULT_CLOUD_MODEL)
+                ?: CloudConfig.DEFAULT_CLOUD_MODEL,
+            applyDereverb = prefs.getBoolean(KEY_DEREVERB, false),
+            selectedPresetId = prefs.getString(KEY_PRESET, CloudPreset.STANDARD.id) ?: CloudPreset.STANDARD.id,
+            selectedQualityId = prefs.getString(KEY_QUALITY, CloudQuality.BALANCED.id) ?: CloudQuality.BALANCED.id,
+            selectedOutputFormatId = prefs.getString(KEY_OUTPUT_FMT, CloudOutputFormat.MP3.id) ?: CloudOutputFormat.MP3.id
+        )
+    }
 
     fun save(config: CloudConfig) {
-        prefs.edit()
+        val editor = prefs.edit()
             .putString(KEY_URL, CloudConfig.normalizeServerUrl(config.serverUrl))
-            .putString(KEY_TOKEN, config.apiToken.trim())
             .putString(KEY_MODEL, config.selectedModelId)
             .putBoolean(KEY_DEREVERB, config.applyDereverb)
             .putString(KEY_PRESET, config.selectedPresetId)
             .putString(KEY_QUALITY, config.selectedQualityId)
             .putString(KEY_OUTPUT_FMT, config.selectedOutputFormatId)
-            .apply()
+
+        val cleanToken = config.apiToken.trim()
+        if (cleanToken.isEmpty()) {
+            editor.remove(KEY_TOKEN_ENC).remove(KEY_TOKEN)
+        } else {
+            val enc = encryptToken(cleanToken)
+            if (enc != null) {
+                editor.putString(KEY_TOKEN_ENC, enc).remove(KEY_TOKEN)
+            } else {
+                editor.putString(KEY_TOKEN, cleanToken)
+            }
+        }
+        editor.apply()
     }
 
+    private fun getOrCreateKey(): SecretKey {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return gen.generateKey()
+    }
+
+    private fun encryptToken(plain: String): String? = runCatching {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        val packed = ByteArray(1 + iv.size + ct.size)
+        packed[0] = iv.size.toByte()
+        System.arraycopy(iv, 0, packed, 1, iv.size)
+        System.arraycopy(ct, 0, packed, 1 + iv.size, ct.size)
+        Base64.encodeToString(packed, Base64.NO_WRAP)
+    }.getOrNull()
+
+    private fun decryptToken(encoded: String): String? = runCatching {
+        val packed = Base64.decode(encoded, Base64.NO_WRAP)
+        val ivLen = packed[0].toInt() and 0xFF
+        val iv = packed.copyOfRange(1, 1 + ivLen)
+        val ct = packed.copyOfRange(1 + ivLen, packed.size)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+        String(cipher.doFinal(ct), Charsets.UTF_8)
+    }.getOrNull()
+
     companion object {
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val KEY_ALIAS = "naqi_api_token_key"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val KEY_URL = "server_url"
         private const val KEY_TOKEN = "api_token"
+        private const val KEY_TOKEN_ENC = "api_token_enc"
         private const val KEY_MODEL = "model_id"
         private const val KEY_DEREVERB = "apply_dereverb"
         private const val KEY_PRESET = "preset_id"
