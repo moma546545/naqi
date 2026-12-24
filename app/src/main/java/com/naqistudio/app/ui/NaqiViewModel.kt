@@ -29,6 +29,9 @@ import com.naqistudio.app.core.audio.NaqiMediaController
 import com.naqistudio.app.core.audio.PublicExporter
 import com.naqistudio.app.core.audio.WavWriter
 import com.naqistudio.app.core.audio.WaveformExtractor
+import com.naqistudio.app.core.update.AppReleaseInfo
+import com.naqistudio.app.core.update.AppUpdater
+import com.naqistudio.app.BuildConfig
 import com.naqistudio.app.core.video.VideoAudioReplacer
 import com.naqistudio.app.core.video.VideoSegmentCutter
 import com.naqistudio.app.data.ProjectStore
@@ -95,6 +98,16 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
     var cacheSizeBytes by mutableLongStateOf(0L)
         private set
     var cacheMessage by mutableStateOf<String?>(null)
+        private set
+    var availableUpdate by mutableStateOf<AppReleaseInfo?>(null)
+        private set
+    var isCheckingUpdate by mutableStateOf(false)
+        private set
+    var isDownloadingUpdate by mutableStateOf(false)
+        private set
+    var updateDownloadProgress by mutableStateOf(0f)
+        private set
+    var updateStatusText by mutableStateOf<String?>(null)
         private set
     var separationState by mutableStateOf(SeparationUiState())
         private set
@@ -189,6 +202,65 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         refreshProjectsAndStorage()
+        checkForAppUpdate(silent = true)
+    }
+
+    fun checkForAppUpdate(silent: Boolean = false) {
+        if (isCheckingUpdate || isDownloadingUpdate) return
+        isCheckingUpdate = true
+        if (!silent) updateStatusText = "جاري فحص التحديثات…"
+        viewModelScope.launch {
+            runCatching {
+                AppUpdater.checkLatestRelease(
+                    repo = BuildConfig.GITHUB_REPO,
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    currentBuildNumber = BuildConfig.CI_BUILD_NUMBER
+                )
+            }.onSuccess { rel ->
+                availableUpdate = rel
+                updateStatusText = when {
+                    rel != null -> "تحديث جديد متاح: ${rel.tagName}"
+                    !silent -> "أنت على أحدث نسخة (${BuildConfig.VERSION_NAME})"
+                    else -> null
+                }
+                if (rel != null && !silent) snackbarMessage = "تحديث جديد متاح: ${rel.tagName}"
+            }.onFailure {
+                if (!silent) updateStatusText = "تعذّر فحص التحديثات"
+            }
+            isCheckingUpdate = false
+        }
+    }
+
+    fun installAvailableUpdate() {
+        val rel = availableUpdate ?: return
+        if (isDownloadingUpdate) return
+        if (!AppUpdater.canInstallPackages(appContext)) {
+            updateStatusText = "فعّل السماح بتثبيت التطبيقات من نقي ستوديو ثم اضغط تحديث الآن"
+            snackbarMessage = updateStatusText
+            AppUpdater.openInstallPermissionSettings(appContext)
+            return
+        }
+        isDownloadingUpdate = true
+        updateDownloadProgress = 0f
+        updateStatusText = "جاري تنزيل التحديث…"
+        viewModelScope.launch {
+            runCatching {
+                AppUpdater.downloadApk(appContext, rel) { p ->
+                    mainHandler.post { updateDownloadProgress = p }
+                }
+            }.onSuccess { apk ->
+                updateStatusText = "اضغط تثبيت لإكمال التحديث"
+                runCatching { AppUpdater.launchApkInstaller(appContext, apk) }
+                    .onFailure { err ->
+                        updateStatusText = "تعذّر فتح المثبت: ${err.localizedMessage}"
+                        snackbarMessage = updateStatusText
+                    }
+            }.onFailure { err ->
+                updateStatusText = "فشل التنزيل: ${err.localizedMessage}"
+                snackbarMessage = updateStatusText
+            }
+            isDownloadingUpdate = false
+        }
     }
 
     override fun onCleared() {
@@ -1255,10 +1327,6 @@ class NaqiViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleSegment(index: Int) {
         syncGapHistory(gapHistory.toggleSegmentAt(index, gapConfig.defaultGapAction))
-    }
-
-    fun resizeSegmentEdge(index: Int, moveStart: Boolean, newMs: Long, recordUndo: Boolean) {
-        syncGapHistory(gapHistory.resizeSegmentEdge(index, moveStart, newMs, recordUndo = recordUndo))
     }
 
     fun undoGapEdit() {

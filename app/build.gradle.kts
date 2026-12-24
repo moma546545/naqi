@@ -9,12 +9,16 @@ android {
     namespace = "com.naqistudio.app"
     compileSdk = 36
 
+    val ciBuildNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+
     defaultConfig {
         applicationId = "com.naqistudio.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 4
+        versionCode = 4 + ciBuildNumber
         versionName = "2.0.0"
+        buildConfigField("int", "CI_BUILD_NUMBER", "$ciBuildNumber")
+        buildConfigField("String", "GITHUB_REPO", "\"moma546545/naqi\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

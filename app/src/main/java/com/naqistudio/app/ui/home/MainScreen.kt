@@ -306,10 +306,17 @@ fun MainScreen(
                 isTesting = vm.isTestingHealth,
                 cacheSizeBytes = vm.cacheSizeBytes,
                 cacheMessage = vm.cacheMessage,
+                availableUpdateTag = vm.availableUpdate?.tagName,
+                isCheckingUpdate = vm.isCheckingUpdate,
+                isDownloadingUpdate = vm.isDownloadingUpdate,
+                updateProgress = vm.updateDownloadProgress,
+                updateStatus = vm.updateStatusText,
                 onSave = vm::updateCloudConfig,
                 onTest = vm::testCloudHealth,
                 onScanQr = onScanServerQr,
                 onClearCache = vm::clearAppCache,
+                onCheckUpdate = { vm.checkForAppUpdate(silent = false) },
+                onInstallUpdate = vm::installAvailableUpdate,
                 onDone = { showSettingsSheet = false }
             )
         }
@@ -445,6 +452,48 @@ private fun LibraryHomeScreen(
                 }
                 if (totalBytes > 0L) {
                     Text(AudioGainUtils.formatSizeMb(totalBytes), style = MonoReadoutStyle, modifier = Modifier.padding(start = 8.dp))
+                }
+            }
+
+            // In-app GitHub Releases Auto-Update Banner
+            vm.availableUpdate?.let { rel ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 10.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Brush.linearGradient(listOf(StemVocals.copy(alpha = 0.24f), GlassSheet)))
+                        .border(1.dp, StemVocals.copy(alpha = 0.55f), RoundedCornerShape(20.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.weight(1f)) {
+                            Text("تحديث جديد متاح • ${rel.tagName}", style = MaterialTheme.typography.titleMedium, color = StemVocals)
+                            Text(
+                                if (vm.isDownloadingUpdate) "جاري التنزيل: ${(vm.updateDownloadProgress * 100).toInt()}%"
+                                else (vm.updateStatusText ?: "اضغط لتحديث التطبيق مع حفظ كل مشاريعك"),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Button(
+                            onClick = vm::installAvailableUpdate,
+                            enabled = !vm.isDownloadingUpdate,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = StemVocals, contentColor = StageBlack)
+                        ) {
+                            Text(if (vm.isDownloadingUpdate) "تنزيل…" else "تحديث الآن", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (vm.isDownloadingUpdate) {
+                        LinearProgressIndicator(
+                            progress = { vm.updateDownloadProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(999.dp)),
+                            color = StemVocals,
+                            trackColor = Color.White.copy(alpha = 0.1f)
+                        )
+                    }
                 }
             }
 
@@ -1086,10 +1135,17 @@ private fun ServerQrSheet(
     isTesting: Boolean,
     cacheSizeBytes: Long,
     cacheMessage: String?,
+    availableUpdateTag: String?,
+    isCheckingUpdate: Boolean,
+    isDownloadingUpdate: Boolean,
+    updateProgress: Float,
+    updateStatus: String?,
     onSave: (CloudConfig) -> Unit,
     onTest: () -> Unit,
     onScanQr: () -> Unit,
     onClearCache: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onInstallUpdate: () -> Unit,
     onDone: () -> Unit
 ) {
     var url by remember(config.serverUrl) { mutableStateOf(config.serverUrl) }
@@ -1132,6 +1188,23 @@ private fun ServerQrSheet(
                 Icon(Icons.Outlined.CleaningServices, null, modifier = Modifier.size(15.dp), tint = StemDrums)
                 Spacer(Modifier.width(4.dp))
                 Text("تنظيف الكاش", color = StemDrums)
+            }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+                updateStatus ?: "الإصدار ${BuildConfig.VERSION_NAME} (#${BuildConfig.CI_BUILD_NUMBER})",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (availableUpdateTag != null) StemVocals else InkMuted,
+                modifier = Modifier.weight(1f)
+            )
+            if (availableUpdateTag != null) {
+                TextButton(onClick = onInstallUpdate, enabled = !isDownloadingUpdate) {
+                    Text(if (isDownloadingUpdate) "${(updateProgress * 100).toInt()}%" else "تحديث الآن", color = StemVocals, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                TextButton(onClick = onCheckUpdate, enabled = !isCheckingUpdate) {
+                    Text(if (isCheckingUpdate) "جاري…" else "فحص التحديثات", color = StemMusic)
+                }
             }
         }
         Text("نقي ستوديو ${BuildConfig.VERSION_NAME} • بدون إعلانات أو تتبع • ملفاتك على جهازك فقط.", style = MaterialTheme.typography.bodySmall)

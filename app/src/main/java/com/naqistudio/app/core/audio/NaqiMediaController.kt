@@ -50,10 +50,10 @@ class NaqiMediaController(
     init {
         ensureChannel()
         session.setCallback(object : MediaSession.Callback() {
-            override fun onPlay() = onTogglePlay()
-            override fun onPause() = onTogglePlay()
-            override fun onStop() = onStop()
-            override fun onSeekTo(pos: Long) = onSeekMs(pos)
+            override fun onPlay() { this@NaqiMediaController.onTogglePlay.invoke() }
+            override fun onPause() { this@NaqiMediaController.onTogglePlay.invoke() }
+            override fun onStop() { this@NaqiMediaController.onStop.invoke() }
+            override fun onSeekTo(pos: Long) { this@NaqiMediaController.onSeekMs.invoke(pos) }
         })
         runCatching {
             val filter = IntentFilter().apply {
