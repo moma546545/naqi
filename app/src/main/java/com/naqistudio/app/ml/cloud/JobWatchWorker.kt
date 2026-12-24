@@ -89,11 +89,17 @@ class JobWatchWorker(
 
             if (!origWav.exists()) {
                 runCatching {
-                    val tmpPcm = File(workDir, "orig_w.f32")
-                    val decoded = MediaDecoder.decodeToFloatPcmFile(applicationContext, Uri.parse(active.sourceUri), tmpPcm)
+                    val decoded = MediaDecoder.decodeToPcm16WavDirect(applicationContext, Uri.parse(active.sourceUri), origWav)
                     val sr = AudioGainUtils.readWavHeader(vocWav).sampleRateHz
-                    AudioDecodeHelper.writeResampledWav(tmpPcm, origWav, decoded.sampleRateHz, decoded.channels, sr)
-                    tmpPcm.delete()
+                    if (decoded.sampleRateHz != sr) {
+                        val tmpPcm = File(workDir, "orig_w.f32")
+                        val aligned = File(workDir, "orig_aligned.wav")
+                        val info = MediaDecoder.decodeToFloatPcmFile(applicationContext, Uri.parse(active.sourceUri), tmpPcm)
+                        AudioDecodeHelper.writeResampledWav(tmpPcm, aligned, info.sampleRateHz, info.channels, sr)
+                        tmpPcm.delete()
+                        origWav.delete()
+                        aligned.renameTo(origWav)
+                    }
                 }
             }
 

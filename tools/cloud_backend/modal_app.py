@@ -120,6 +120,7 @@ class SeparatorService:
         from audio_separator.separator import Separator
 
         params = QUALITY_PARAMS.get(quality_key, QUALITY_PARAMS["balanced"])
+        bitrate = {"fast": "128k", "balanced": "192k", "quality": "320k"}.get(quality_key, "192k")
         if self.separator is None or self.quality_key != quality_key:
             self.separator = None
             self.loaded_model = None
@@ -127,7 +128,7 @@ class SeparatorService:
             self.separator = Separator(
                 model_file_dir=MODEL_CACHE_DIR,
                 output_format="MP3",
-                output_bitrate="320k",
+                output_bitrate=bitrate,
                 use_autocast=True,
                 normalization_threshold=0.94,
                 mdxc_params=dict(params),
@@ -228,7 +229,7 @@ class SeparatorService:
                         cmd.extend([
                             "-filter_complex",
                             f"{labels}amix=inputs={len(non_vocals)}:duration=longest:normalize=0,alimiter=limit=0.95",
-                            "-c:a", "libmp3lame", "-b:a", "320k", str(mix_out),
+                            "-c:a", "libmp3lame", "-b:a", {"fast": "128k", "balanced": "192k", "quality": "320k"}.get(used_profile, "192k"), str(mix_out),
                         ])
                         subprocess.run(cmd, check=True)
                     if mix_out.exists():

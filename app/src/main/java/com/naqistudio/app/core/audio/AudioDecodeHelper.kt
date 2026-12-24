@@ -24,30 +24,31 @@ object AudioDecodeHelper {
         keepRawMp3Path: File? = null,
         onStatus: (String) -> Unit = {}
     ): File? {
-        val rawMp3Saved = if (keepRawMp3Path != null && downloaded.extension.equals("mp3", ignoreCase = true)) {
-            downloaded.copyTo(keepRawMp3Path, overwrite = true)
-            keepRawMp3Path
-        } else {
-            null
-        }
-
         if (downloaded.extension.equals("wav", ignoreCase = true)) {
             if (downloaded.absolutePath != targetWav.absolutePath) {
                 downloaded.copyTo(targetWav, overwrite = true)
                 downloaded.delete()
             }
-            return rawMp3Saved
+            return null
         }
 
+        // Fast direct decode: MP3/M4A -> stereo PCM_16 WAV with ZERO temp `.f32` file!
         onStatus("فك ضغط ${downloaded.name}…")
-        val tmpPcm = File(workDir, tempPcmName)
-        val decoded = MediaDecoder.decodeToFloatPcmFile(context, Uri.fromFile(downloaded), tmpPcm)
-        withContext(Dispatchers.IO) {
-            writeResampledWav(tmpPcm, targetWav, decoded.sampleRateHz, decoded.channels, decoded.sampleRateHz)
-            tmpPcm.delete()
-            downloaded.delete()
+        MediaDecoder.decodeToPcm16WavDirect(context, Uri.fromFile(downloaded), targetWav)
+
+        return withContext(Dispatchers.IO) {
+            if (keepRawMp3Path != null && downloaded.extension.equals("mp3", ignoreCase = true)) {
+                if (keepRawMp3Path.exists()) keepRawMp3Path.delete()
+                if (!downloaded.renameTo(keepRawMp3Path)) {
+                    downloaded.copyTo(keepRawMp3Path, overwrite = true)
+                    downloaded.delete()
+                }
+                keepRawMp3Path
+            } else {
+                downloaded.delete()
+                null
+            }
         }
-        return rawMp3Saved
     }
 
     fun writeResampledWav(

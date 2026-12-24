@@ -53,7 +53,7 @@ object CloudSeparatorClient {
                     error("السيرفر رجّع خطأ ($code): ${body.take(180)}")
                 }
                 val cuda = runCatching { JSONObject(body).optBoolean("cuda", false) }.getOrDefault(false)
-                return@withContext if (cuda) "متصل • GPU جاهز ✅" else "متصل بنجاح ✅"
+                return@withContext if (cuda) "متصل • GPU جاهز" else "متصل بنجاح"
             } catch (e: IOException) {
                 lastError = e
                 if (attempt < 3) delay(1200L * attempt)
@@ -76,6 +76,26 @@ object CloudSeparatorClient {
         require(token.isNotBlank()) { "أدخل API Token أولاً." }
         require(audioFile.exists() && audioFile.length() > 0L) { "الملف الصوتي غير موجود." }
         submitJobWithRetry(base, token, config, audioFile, uploadFilename, onStatus)
+    }
+
+    suspend fun cancelJob(serverUrl: String, apiToken: String, jobId: String): Boolean = withContext(Dispatchers.IO) {
+        val base = CloudConfig.normalizeServerUrl(serverUrl)
+        val token = apiToken.trim()
+        if (jobId.isBlank() || !(base.startsWith("https://") || base.startsWith("http://"))) return@withContext false
+        val conn = (URL("$base/jobs/$jobId").openConnection() as HttpURLConnection).apply {
+            requestMethod = "DELETE"
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            setRequestProperty("Connection", "close")
+            setRequestProperty("Authorization", "Bearer $token")
+        }
+        try {
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn.disconnect()
+        }
     }
 
     suspend fun pollAndDownloadJob(
@@ -342,12 +362,18 @@ object CloudSeparatorClient {
                     if (stemKey != null) {
                         val target = File(workDir, "${stemKey}_dl.$ext")
                         var dlBytes = 0L
-                        FileOutputStream(target).use { fos ->
+                        var lastReportMs = 0L
+                        BufferedOutputStream(FileOutputStream(target), 64 * 1024).use { fos ->
                             while (true) {
                                 val read = zis.read(buf)
                                 if (read <= 0) break
                                 fos.write(buf, 0, read)
                                 dlBytes += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastReportMs >= 400L) {
+                                    lastReportMs = now
+                                    onStatus("تنزيل $stemKey: ${"%.1f".format(dlBytes / 1048576.0)} MB…")
+                                }
                             }
                         }
                         when (stemKey) {

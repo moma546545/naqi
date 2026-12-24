@@ -24,8 +24,13 @@ data class StudioProject(
     val mp3VocalsPath: String? = null,
     val mp3InstPath: String? = null,
     val extraStemsMp3: Map<String, String> = emptyMap(),
+    val wasTrimmedVideo: Boolean = false,
     val updatedAtEpochMs: Long = System.currentTimeMillis()
 ) {
+    fun projectDir(): File? = File(vocalsWavPath).parentFile
+    fun vocPeaksCache(): File? = projectDir()?.let { File(it, "voc_peaks.bin") }
+    fun instPeaksCache(): File? = projectDir()?.let { File(it, "inst_peaks.bin") }
+
     fun diskSizeBytes(): Long {
         val dir = File(vocalsWavPath).parentFile
         return if (dir != null && dir.exists()) {

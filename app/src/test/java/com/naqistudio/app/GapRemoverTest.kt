@@ -182,4 +182,57 @@ class GapRemoverTest {
             wav.delete()
         }
     }
+
+    @Test
+    fun wsolaSpeedUpShortensDurationWhileKeepingWaveEnergyAndContinuity() {
+        val sr = 16000
+        val frames = sr * 2 // 2.0s sine wave @ 220Hz
+        val input = FloatArray(frames * 2)
+        for (f in 0 until frames) {
+            val s = (0.4 * kotlin.math.sin(2.0 * kotlin.math.PI * 220.0 * f / sr)).toFloat()
+            input[f * 2] = s
+            input[f * 2 + 1] = s
+        }
+        val sped = GapRemoverEngine.timeCompressPreservePitch(input, channels = 2, sampleRateHz = sr, factor = 2.0f)
+        val outFrames = sped.size / 2
+        assertTrue("Expected ~1.0s output, got $outFrames frames", outFrames in (sr * 0.90).toInt()..(sr * 1.10).toInt())
+        val peak = AudioGainUtils.measurePeak(sped)
+        assertTrue("Output peak should remain strong and bounded (was $peak)", peak in 0.25f..1.0f)
+    }
+
+    @Test
+    fun resizeSegmentEdgeKeepsTimelineContiguousWithUndo() {
+        val history = GapHistory(
+            listOf(
+                KeepSegment(0L, 1000L, SegmentAction.KEEP),
+                KeepSegment(1000L, 3000L, SegmentAction.CUT),
+                KeepSegment(3000L, 5000L, SegmentAction.KEEP)
+            )
+        )
+        val resized = history.resizeSegmentEdge(index = 1, moveStart = true, newMs = 1500L)
+        assertEquals(1500L, resized[0].endMs)
+        assertEquals(1500L, resized[1].startMs)
+        val undone = history.undo()
+        assertEquals(1000L, undone[1].startMs)
+    }
+
+    @Test
+    fun waveformExtractorCachesAndReloadsPeaks() {
+        val wav = File.createTempFile("naqi_pk_", ".wav")
+        val cache = File.createTempFile("naqi_pk_", ".bin")
+        cache.delete()
+        try {
+            val sr = 8000
+            val tone = FloatArray(sr * 2) { 0.3f }
+            com.naqistudio.app.core.audio.WavWriter(wav, sr, 2).use { it.writeSamples(tone) }
+            val first = com.naqistudio.app.core.audio.WaveformExtractor.extractPeaks(wav, targetBars = 64, cacheFile = cache)
+            assertTrue(cache.exists())
+            val cached = com.naqistudio.app.core.audio.WaveformExtractor.loadPeaksCache(cache, expectedBars = 64)
+            assertEquals(first.size, cached!!.size)
+            assertEquals(first[10], cached[10], 1e-5f)
+        } finally {
+            wav.delete()
+            cache.delete()
+        }
+    }
 }

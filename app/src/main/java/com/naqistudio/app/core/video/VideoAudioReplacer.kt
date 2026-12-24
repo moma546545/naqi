@@ -12,14 +12,21 @@ import java.io.File
 import java.nio.ByteBuffer
 
 /**
- * Phase 5 baseline: replaces the audio track of an MP4 video while copying the
- * original compressed video stream intact (`Stream Copy` — fast, zero quality loss).
+ * Replaces the audio track of an MP4 video while copying the original compressed
+ * video stream intact (`Stream Copy` — fast, zero video quality loss).
  *
- * NOTE: Frame-exact video cutting (and synchronized `Speed up 2x/4x`) requires
- * video re-encoding because `MediaExtractor` seeks only to sync samples (keyframes).
- * That advanced cutter builds on top of this verified remuxer in a later step.
+ * Properly **interleaves video and audio samples by presentation timestamp (`pts`)**
+ * so long/high-bitrate MP4s never suffer A/V drift or bloated moov tables, and validates
+ * codec compatibility early with clear Arabic error messages.
  */
 object VideoAudioReplacer {
+
+    private val SUPPORTED_VIDEO_MIMES = setOf(
+        MediaFormat.MIMETYPE_VIDEO_AVC,
+        MediaFormat.MIMETYPE_VIDEO_HEVC,
+        MediaFormat.MIMETYPE_VIDEO_MPEG4,
+        MediaFormat.MIMETYPE_VIDEO_H263
+    )
 
     suspend fun replaceAudioStreamCopy(
         context: Context,
@@ -42,17 +49,69 @@ object VideoAudioReplacer {
             val audioTrackIdx = findTrack(audioExtractor, "audio/")
                 ?: error("لا يوجد مسار صوت في ملف M4A البديل.")
 
+            val videoFormat = videoExtractor.getTrackFormat(videoTrackIdx)
+            val videoMime = videoFormat.getString(MediaFormat.KEY_MIME).orEmpty()
+            if (videoMime.isNotEmpty() && videoMime !in SUPPORTED_VIDEO_MIMES) {
+                error("صيغة الفيديو ($videoMime) لا تدعم التبديل السريع داخل MP4. صدّر الصوت WAV/M4A أو حوّل الفيديو إلى MP4 (H.264/HEVC).")
+            }
+
             videoExtractor.selectTrack(videoTrackIdx)
             audioExtractor.selectTrack(audioTrackIdx)
 
             muxer = MediaMuxer(outputMp4File.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val outVideoTrack = muxer.addTrack(videoExtractor.getTrackFormat(videoTrackIdx))
+            val outVideoTrack = muxer.addTrack(videoFormat)
             val outAudioTrack = muxer.addTrack(audioExtractor.getTrackFormat(audioTrackIdx))
             muxer.start()
             muxerStarted = true
 
-            copyTrack(videoExtractor, muxer, outVideoTrack)
-            copyTrack(audioExtractor, muxer, outAudioTrack)
+            // Proper timestamp-interleaved muxing (video <= audio).
+            val vidBuf = ByteBuffer.allocate(2 * 1024 * 1024)
+            val audBuf = ByteBuffer.allocate(512 * 1024)
+            val info = MediaCodec.BufferInfo()
+
+            var vidTime = videoExtractor.sampleTime
+            var audTime = audioExtractor.sampleTime
+            var vidDone = vidTime < 0L
+            var audDone = audTime < 0L
+
+            while (!vidDone || !audDone) {
+                val writeVideo = when {
+                    vidDone -> false
+                    audDone -> true
+                    else -> vidTime <= audTime
+                }
+                if (writeVideo) {
+                    vidBuf.clear()
+                    val size = videoExtractor.readSampleData(vidBuf, 0)
+                    if (size < 0) {
+                        vidDone = true
+                    } else {
+                        info.offset = 0
+                        info.size = size
+                        info.presentationTimeUs = videoExtractor.sampleTime.coerceAtLeast(0L)
+                        info.flags = videoExtractor.sampleFlags
+                        muxer.writeSampleData(outVideoTrack, vidBuf, info)
+                        videoExtractor.advance()
+                        vidTime = videoExtractor.sampleTime
+                        if (vidTime < 0L) vidDone = true
+                    }
+                } else {
+                    audBuf.clear()
+                    val size = audioExtractor.readSampleData(audBuf, 0)
+                    if (size < 0) {
+                        audDone = true
+                    } else {
+                        info.offset = 0
+                        info.size = size
+                        info.presentationTimeUs = audioExtractor.sampleTime.coerceAtLeast(0L)
+                        info.flags = audioExtractor.sampleFlags
+                        muxer.writeSampleData(outAudioTrack, audBuf, info)
+                        audioExtractor.advance()
+                        audTime = audioExtractor.sampleTime
+                        if (audTime < 0L) audDone = true
+                    }
+                }
+            }
 
             outputMp4File
         } finally {
@@ -69,21 +128,5 @@ object VideoAudioReplacer {
             if (mime.startsWith(mimePrefix)) return i
         }
         return null
-    }
-
-    private fun copyTrack(extractor: MediaExtractor, muxer: MediaMuxer, outTrack: Int) {
-        val buffer = ByteBuffer.allocate(1024 * 1024)
-        val info = MediaCodec.BufferInfo()
-        while (true) {
-            buffer.clear()
-            val sampleSize = extractor.readSampleData(buffer, 0)
-            if (sampleSize < 0) break
-            info.offset = 0
-            info.size = sampleSize
-            info.presentationTimeUs = extractor.sampleTime
-            info.flags = extractor.sampleFlags
-            muxer.writeSampleData(outTrack, buffer, info)
-            extractor.advance()
-        }
     }
 }

@@ -8,16 +8,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /**
  * Encodes a PCM_16 WAV file into M4A (AAC-LC) using Android's native
- * `MediaCodec` (encoder) + `MediaMuxer` (MP4 container).
+ * `MediaCodec` (encoder) + `MediaMuxer` (MP4 container), reusing a single
+ * scratch buffer and draining all queued output buffers per pass.
  */
 object AacM4aExporter {
 
-    private const val TIMEOUT_US = 10_000L
+    private const val TIMEOUT_US = 5_000L
 
     suspend fun exportFromWav(
         wavFile: File,
@@ -45,6 +44,8 @@ object AacM4aExporter {
         val muxer = MediaMuxer(outM4aFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         var muxerStarted = false
         var trackIndex = -1
+        var scratch = ByteArray(16 * 1024)
+        var lastProgressMs = 0L
 
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -68,27 +69,25 @@ object AacM4aExporter {
                             if (remaining <= 0L) {
                                 val ptsUs = (totalFramesFed * 1_000_000L) / header.sampleRateHz
                                 codec.queueInputBuffer(
-                                    inIdx,
-                                    0,
-                                    0,
-                                    ptsUs,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                    inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM
                                 )
                                 sawInputEos = true
                             } else {
                                 val maxRead = minOf(inBuf.remaining().toLong(), remaining).toInt()
                                 val aligned = (maxRead / bytesPerFrame) * bytesPerFrame
-                                val tmp = ByteArray(aligned)
-                                val read = raf.read(tmp)
+                                if (scratch.size < aligned) scratch = ByteArray(aligned)
+                                val read = raf.read(scratch, 0, aligned)
                                 if (read <= 0) {
                                     remaining = 0L
                                 } else {
-                                    inBuf.put(tmp, 0, read)
+                                    inBuf.put(scratch, 0, read)
                                     val ptsUs = (totalFramesFed * 1_000_000L) / header.sampleRateHz
                                     codec.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
                                     remaining -= read.toLong()
                                     totalFramesFed += (read / bytesPerFrame).toLong()
-                                    if (header.totalFrames > 0L) {
+                                    val now = System.currentTimeMillis()
+                                    if (header.totalFrames > 0L && now - lastProgressMs >= 150L) {
+                                        lastProgressMs = now
                                         onProgress((totalFramesFed.toFloat() / header.totalFrames).coerceIn(0f, 1f))
                                     }
                                 }
@@ -96,28 +95,33 @@ object AacM4aExporter {
                         }
                     }
 
-                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
-                    when {
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            check(!muxerStarted) { "Output format changed twice" }
-                            trackIndex = muxer.addTrack(codec.outputFormat)
-                            muxer.start()
-                            muxerStarted = true
-                        }
-                        outIdx >= 0 -> {
-                            val outBuf = codec.getOutputBuffer(outIdx)
-                            if (outBuf != null && bufferInfo.size > 0 && muxerStarted) {
-                                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                                    outBuf.position(bufferInfo.offset)
-                                    outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                    muxer.writeSampleData(trackIndex, outBuf, bufferInfo)
+                    var outIdx = codec.dequeueOutputBuffer(bufferInfo, if (sawInputEos) TIMEOUT_US else 1_000L)
+                    while (outIdx != MediaCodec.INFO_TRY_AGAIN_LATER) {
+                        when {
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                check(!muxerStarted) { "Output format changed twice" }
+                                trackIndex = muxer.addTrack(codec.outputFormat)
+                                muxer.start()
+                                muxerStarted = true
+                            }
+                            outIdx >= 0 -> {
+                                val outBuf = codec.getOutputBuffer(outIdx)
+                                if (outBuf != null && bufferInfo.size > 0 && muxerStarted) {
+                                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                        outBuf.position(bufferInfo.offset)
+                                        outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                        muxer.writeSampleData(trackIndex, outBuf, bufferInfo)
+                                    }
+                                }
+                                codec.releaseOutputBuffer(outIdx, false)
+                                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                    sawOutputEos = true
+                                    break
                                 }
                             }
-                            codec.releaseOutputBuffer(outIdx, false)
-                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                sawOutputEos = true
-                            }
                         }
+                        if (sawOutputEos) break
+                        outIdx = codec.dequeueOutputBuffer(bufferInfo, 0L)
                     }
                 }
             }

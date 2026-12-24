@@ -148,8 +148,13 @@ def release_cuda_cache() -> None:
             pass
 
 
+def _bitrate_for_quality(quality_key: str) -> str:
+    return {"fast": "128k", "balanced": "192k", "quality": "320k"}.get(quality_key, "192k")
+
+
 def get_separator(model_filename: str, quality_key: str = "balanced") -> Separator:
     params = QUALITY_PARAMS.get(quality_key, QUALITY_PARAMS["balanced"])
+    bitrate = _bitrate_for_quality(quality_key)
     if _state["separator"] is None or _state["quality_key"] != quality_key:
         _state["separator"] = None
         _state["loaded_model"] = None
@@ -157,7 +162,7 @@ def get_separator(model_filename: str, quality_key: str = "balanced") -> Separat
         _state["separator"] = Separator(
             model_file_dir=MODEL_CACHE_DIR,
             output_format="MP3",
-            output_bitrate="320k",
+            output_bitrate=bitrate,
             use_autocast=True,
             normalization_threshold=0.94,
             mdxc_params=dict(params),
@@ -242,7 +247,7 @@ def run_dereverb_pass(vocals_path: Path, out_dir: Path, quality_key: str, job_id
     return vocals_path
 
 
-def mix_instrumental_with_ffmpeg(non_vocal_paths: list[Path], out_mp3: Path) -> Path | None:
+def mix_instrumental_with_ffmpeg(non_vocal_paths: list[Path], out_mp3: Path, bitrate: str = "192k") -> Path | None:
     existing = [p for p in non_vocal_paths if p.exists()]
     if not existing:
         return None
@@ -254,7 +259,7 @@ def mix_instrumental_with_ffmpeg(non_vocal_paths: list[Path], out_mp3: Path) -> 
         cmd.extend(["-i", str(p)])
     inputs_label = "".join(f"[{i}:a]" for i in range(len(existing)))
     filter_expr = f"{inputs_label}amix=inputs={len(existing)}:duration=longest:normalize=0,alimiter=limit=0.95"
-    cmd.extend(["-filter_complex", filter_expr, "-c:a", "libmp3lame", "-b:a", "320k", str(out_mp3)])
+    cmd.extend(["-filter_complex", filter_expr, "-c:a", "libmp3lame", "-b:a", bitrate, str(out_mp3)])
     subprocess.run(cmd, check=True)
     return out_mp3 if out_mp3.exists() else None
 
@@ -323,7 +328,7 @@ def process_job_worker(
                     raise RuntimeError(f"Expected multi-stems, got: {[str(p) for p in resolved_outputs]}")
                 non_vocals = [p for k, p in stems_map.items() if k != "vocals" and k != "instrumental"]
                 if "instrumental" not in stems_map:
-                    inst_mix = mix_instrumental_with_ffmpeg(non_vocals, out_dir / "instrumental_mix.mp3")
+                    inst_mix = mix_instrumental_with_ffmpeg(non_vocals, out_dir / "instrumental_mix.mp3", _bitrate_for_quality(used_profile))
                     if inst_mix is not None:
                         stems_map["instrumental"] = inst_mix
             else:
@@ -478,13 +483,54 @@ def download_job_result(job_id: str, authorization: str | None = Header(default=
         raise HTTPException(status_code=404, detail="Result file missing.")
 
     def cleanup_later() -> None:
-        time.sleep(180)
+        time.sleep(600)
         with _jobs_lock:
             _jobs.pop(job_id, None)
         cleanup_job_dir(zip_path.parent)
 
     threading.Thread(target=cleanup_later, daemon=True).start()
     return FileResponse(str(zip_path), media_type="application/zip", filename="stems.zip")
+
+
+@app.delete("/jobs/{job_id}")
+def cancel_job(job_id: str, authorization: str | None = Header(default=None)):
+    verify_token(authorization)
+    with _jobs_lock:
+        job = _jobs.pop(job_id, None)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if job.get("zip_path"):
+        cleanup_job_dir(Path(job["zip_path"]).parent)
+    else:
+        cleanup_job_dir(JOBS_DIR / job_id)
+    return {"job_id": job_id, "status": "cancelled"}
+
+
+def _ttl_reaper_loop() -> None:
+    """Deletes finished/failed/abandoned job folders older than 45 minutes."""
+    ttl_s = 45 * 60
+    while True:
+        time.sleep(300)
+        cutoff = time.time() - ttl_s
+        stale_ids: list[str] = []
+        with _jobs_lock:
+            for jid, info in list(_jobs.items()):
+                if info.get("status") in ("done", "failed") and info.get("created_at", 0) < cutoff:
+                    stale_ids.append(jid)
+                    _jobs.pop(jid, None)
+        for jid in stale_ids:
+            cleanup_job_dir(JOBS_DIR / jid)
+        if JOBS_DIR.exists():
+            for child in JOBS_DIR.iterdir():
+                if child.is_dir():
+                    try:
+                        if child.stat().st_mtime < cutoff:
+                            cleanup_job_dir(child)
+                    except OSError:
+                        pass
+
+
+threading.Thread(target=_ttl_reaper_loop, daemon=True).start()
 
 
 def show_pairing_qr(public_url: str, api_token: str) -> None:

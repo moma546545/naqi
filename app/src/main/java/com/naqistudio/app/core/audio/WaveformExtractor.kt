@@ -1,19 +1,33 @@
 package com.naqistudio.app.core.audio
 
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
 
 /**
- * Extracts normalized peak bins [0..1] from a WAV file by streaming in blocks
- * so the Studio Waveform renders smoothly with minimal memory usage.
+ * Extracts normalized peak bins [0..1] from a WAV file by streaming in blocks,
+ * with tiny binary peak caching (`~1 KB` per track) so opening Studio projects
+ * and rendering mini-waveforms in Library rows is instantaneous.
  */
 object WaveformExtractor {
 
-    fun extractPeaks(wavFile: File, targetBars: Int = 220): FloatArray {
+    fun extractPeaks(
+        wavFile: File,
+        targetBars: Int = 220,
+        cacheFile: File? = null
+    ): FloatArray {
         if (!wavFile.exists() || targetBars <= 0) return FloatArray(0)
+
+        if (cacheFile != null && cacheFile.exists() && cacheFile.lastModified() >= wavFile.lastModified()) {
+            loadPeaksCache(cacheFile, targetBars)?.let { return it }
+        }
+
         val header = AudioGainUtils.readWavHeader(wavFile)
         val totalFrames = header.totalFrames
         if (totalFrames <= 0L) return FloatArray(targetBars)
@@ -55,6 +69,30 @@ object WaveformExtractor {
         }
 
         val maxPeak = peaks.maxOrNull()?.coerceAtLeast(1e-4f) ?: 1f
-        return FloatArray(peaks.size) { (peaks[it] / maxPeak).coerceIn(0f, 1f) }
+        val normalized = FloatArray(peaks.size) { (peaks[it] / maxPeak).coerceIn(0f, 1f) }
+        if (cacheFile != null) {
+            runCatching { savePeaksCache(cacheFile, normalized) }
+        }
+        return normalized
+    }
+
+    fun loadPeaksCache(cacheFile: File, expectedBars: Int? = null): FloatArray? {
+        if (!cacheFile.exists() || cacheFile.length() < 4L) return null
+        return runCatching {
+            DataInputStream(FileInputStream(cacheFile).buffered()).use { dis ->
+                val count = dis.readInt()
+                if (count <= 0 || count > 4096) return null
+                if (expectedBars != null && count != expectedBars) return null
+                FloatArray(count) { dis.readFloat().coerceIn(0f, 1f) }
+            }
+        }.getOrNull()
+    }
+
+    private fun savePeaksCache(cacheFile: File, peaks: FloatArray) {
+        cacheFile.parentFile?.mkdirs()
+        DataOutputStream(FileOutputStream(cacheFile).buffered()).use { dos ->
+            dos.writeInt(peaks.size)
+            for (v in peaks) dos.writeFloat(v)
+        }
     }
 }
